@@ -118,3 +118,44 @@ All 10 stages (`[0/9]` through `[9/9]`) exited cleanly with code **`0`**:
   1. `EvenMoE` EPLB cuts mean layer skew all the way to **`1.000×`** on the 43-layer MoE trace, while `GPU LLEP + Option A` handles sudden microbatch collapse (such as Layer 42 `[8192, 0] -> [5564, 2628]`) dynamically at **`1.43×–1.44×`** kernel+P2P speedup (`1.18×–1.36×` end-to-end) with exact `0.00000` parity over `1Cat-vLLM`'s `sm_70` Marlin kernel.
   2. For 384-expert × 40-layer models (`17.40 MiB/expert` W4A16), `2× 16 GB` GPUs cannot keep even `10%` of hot experts statically resident across all 40 layers (`12.94 GiB/GPU` before KV cache), making `2-tier Hot-TP HBM2 + Cold Pinned-RAM -> ForeignSlot` offloading + PCIe prefetch essential on 2× 16 GB setups (whereas `8× 16 GB = 128 GB` holds `25%–35%` hot tier at `8.18–11.41 GiB/GPU`).
   3. Over PCIe `Gen3 x8` (`6.12 GB/s`), double-buffered async H2D prefetch gives `1.06×–1.10×` layer speedup even in Python-scheduled chunks; moving multi-chunk cold prefill onto a batched resident layer / host-DMA pipeline + higher expert reuse (batching across requests) is the clear next win once `T >= 256` touches >200 cold experts.
+---
+
+## Phase-2 Verified Benchmarks (`2× Tesla V100-SXM2-16GB`, CUDA 12.9 `sm_70`, Driver `580.196.07`)
+
+### 1. Static `sm_70` PTXAS + `cuobjdump --dump-sass` Gate (`phase2/build/libvolta_phase2.so`)
+- **`AUDIT PASS: 0 spills across 23 sm_70 kernels`** (`0 B` stack frame, `0 B` ptxas spills, `0` SASS `STL`/`LDL` ops across every kernel; fused 80-SM `GKV1-128L` encode & decode kernels both compile to `40` registers).
+
+### 2. Idea 10 — 80-SM Multi-Page Batched `GKV1-128L` PCIe Gen3 Crossover Sweep (`64 KiB` / KV page, 100% bit-exact + GPU GF(2) CRC32)
+
+| Pages (`B`) | Raw KV | Ratio | GPU Enc | GPU Dec + CRC | Offload D2H (Raw → GKV1) | Restore H2D (Raw → GKV1) | Net Roundtrip |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `16` | `1.0 MB` | `2.10×` | `2.6 GB/s` | `3.4 GB/s` | `0.16 → 0.53 ms` (`0.30×`) | `0.17 → 0.41 ms` (`0.43×`) | `0.35×` |
+| `32` | `2.1 MB` | `2.10×` | `5.2 GB/s` | `6.9 GB/s` | `0.32 → 0.62 ms` (`0.52×`) | `0.34 → 0.49 ms` (`0.71×`) | `0.59×` |
+| `64` | `4.2 MB` | `2.11×` | `8.1 GB/s` | `11.9 GB/s` | `0.64 → 0.88 ms` (`0.73×`) | **`0.68 → 0.68 ms` (`1.00×`)** | `0.85×` |
+| `128` | `8.4 MB` | `2.11×` | `12.2 GB/s` | `18.4 GB/s` | `1.28 → 1.36 ms` (`0.94×`) | **`1.36 → 1.11 ms` (`1.23×`)** | **`1.07×`** |
+| **`256`** | **`16.8 MB`** | **`2.11×`** | **`15.4–15.9 GB/s`** | **`24.2 GB/s`** | **`2.55 → 2.34–2.37 ms` (`1.08×–1.09×`)** | **`2.72 → 2.01 ms` (`1.36×`)** | **`1.20×`** |
+
+- **Empirical auto-bypass policy (`MIN_GPU_BATCH_PAGES = 128`):** Enable 80-SM GPU `GKV1-128L` at `>= 128` pages (`>= 8 MiB`); bypass to raw DMA or zero-VRAM CPU `ZKV1` below `64` pages.
+
+### 3. Idea 7 + 8 — `1Cat-vLLM` PR `#1669` v2 (`#1672`) Persistent HBM2 LFU + Zero-PCIe D2D Promotion (`E=128, H=5120, I=2304, top_k=6, g=128`)
+
+**A. Strict Equal-VRAM Budget (`v1 hot=48+0` vs `v2 hot=32+16`, identical `835.3 MiB` HBM2, `delta = +0.00 MiB`):**
+
+| Regime (Domain Shift) | v1 Static Hot (`48+0`) | v2 Dynamic LFU (`32+16`) | Speedup | LFU Hit Rate | FP16 Parity |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `EqVRAM_Decode_T1_Shift` | `15.17 ms` | **`4.45 ms`** | **`3.41×`** | **`87.7%`** (`100/114`) | **`0.000000`** |
+| `EqVRAM_Decode_T16_Shift` | `64.09 ms` | **`35.41 ms`** | **`1.81×`** | **`56.6%`** (`347/613`) | `0.000122` |
+| `EqVRAM_Prefill_T256_Shift` | `205.85 ms` | **`206.83 ms`** | **`1.00×`** (`-0.48%`) | `18.8%` (`379/2016`) | `0.000244` |
+
+**B. Add-On LFU (`v1 hot=32+0` vs `v2 hot=32+24`, `+417.7 MiB` LFU slab):**
+
+| Regime | v1 AsyncOverlap (`32+0`) | v2 LFU+D2D+Gate (`32+24`) | Speedup | LFU Hit Rate | FP16 Parity |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `Decode_T1_DomainShift` | `13.59 ms` | **`3.81 ms`** | **`3.57×`** | **`90.7%`** (`88/97`) | `0.000122` |
+| `Decode_T16_ZipfTail` | `75.57 ms` | **`23.52 ms`** | **`3.21×`** | **`72.2%`** (`428/593`) | `0.000183` |
+| `Decode_T16_DomainShift` | `80.50 ms` | **`23.05 ms`** | **`3.49×`** | **`74.4%`** (`470/632`) | `0.000244` |
+| `Prefill_T256_ZipfTail` | `236.46 ms` | **`167.35 ms`** | **`1.41×`** | **`29.8%`** (`560/1881`) | `0.000244` |
+
+### 4. Idea 9 (CUDA VMM) & Idea 11 (Host-Filtered Prefill Ring vs `#1550` Negative Control)
+- **Idea 9 (`vmm_arena_probe`):** `ranks=2, vmm_supported=1, granularity=2 MiB, p2p_capable=1, graph_remap_ok=1, peer_read_ok=1` (`va_before == va_after` across physical remap without recapturing `cudaGraphExec_t`; Linux driver allocates contiguous 2 MiB-aligned VAs with `exact_hint_matched=0`).
+- **Idea 11 (`run_gpu_3arm_verification`, FP16 parity `0.000000`):** `Sync = 15.15 ms` (`50.3 MB`), `BlindPreRoutingDMA_NegCtrl = 66.03 ms` (`402.7 MB`, `4.36×` slower), **`HostFilteredRollingRing = 9.46 ms` (`1.60×` vs `Sync`, `6.98×` vs `BlindNegCtrl`)**.
