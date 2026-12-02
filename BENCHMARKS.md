@@ -137,6 +137,17 @@ All 10 stages (`[0/9]` through `[9/9]`) exited cleanly with code **`0`**:
 
 - **Empirical auto-bypass policy (`MIN_GPU_BATCH_PAGES = 128`):** Enable 80-SM GPU `GKV1-128L` at `>= 128` pages (`>= 8 MiB`); bypass to raw DMA or zero-VRAM CPU `ZKV1` below `64` pages.
 
+> **Important Real-Model Negative Result (`Qwen3.5-9B` FP16 KV Cache, 2048 real tokens, 8 full-attention layers, `64 KiB` vLLM pages):**
+> The `2.11×` table above uses a synthetic smooth-delta generator (`±6 ULP` mantissa drift). When evaluated on **live FP16 KV cache tensors captured from a real `Qwen3.5-9B` FP16 prefill**, the 10-bit FP16 mantissa behaves as near-uniform noise (`H(raw hi/lo) = 5.73 / 7.99 bits`), imposing a **hard `1.17×` lossless Shannon entropy ceiling** (`zlib -1 = 1.071×`, `GKV1-128L = 1.023×`; even BF16-cast reaches only `1.48×` ceiling / `1.234×` `zlib -1` / `1.185×` `GKV1`).
+>
+> | Real `Qwen3.5-9B` FP16 KV Pages | Raw MiB | Uncompressed D2H | `GKV1-128L` D2H | Uncompressed H2D | `GKV1-128L` H2D | Ratio |
+> | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+> | 128 | 8.0 | `1.62 ms` | `2.63 ms` (**`0.62×`**) | `1.72 ms` | `2.35 ms` (**`0.73×`**) | `1.02×` |
+> | 256 | 16.0 | `3.02 ms` | `4.45 ms` (**`0.68×`**) | `3.21 ms` | `4.02 ms` (**`0.80×`**) | `1.02×` |
+> | 512 | 32.0 | `5.80 ms` | `9.23 ms` (**`0.63×`**) | `6.18 ms` | `8.16 ms` (**`0.76×`**) | `1.03×` |
+>
+> **Engineering conclusion:** Lossless bit-plane entropy coding is **net slower (`0.62×–0.80×`)** and saves only `~2–3%` host RAM on real V100 FP16 KV caches while consuming SMs and scratch VRAM. Idea 10 is retained here solely as a verified negative-result reference; practical PCIe KV offload acceleration on Volta requires lossy/quantized representations (e.g., INT8/FP8 KV quantization) rather than lossless FP16 entropy coding.
+
 ### 3. Idea 7 + 8 — `1Cat-vLLM` PR `#1669` v2 (`#1672`) Persistent HBM2 LFU + Zero-PCIe D2D Promotion (`E=128, H=5120, I=2304, top_k=6, g=128`)
 
 **A. Strict Equal-VRAM Budget (`v1 hot=48+0` vs `v2 hot=32+16`, identical `835.3 MiB` HBM2, `delta = +0.00 MiB`):**
