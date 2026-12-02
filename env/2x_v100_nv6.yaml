@@ -1,0 +1,36 @@
+profile_name: 2x_v100_nv6
+world_size: 2
+gpu_arch: sm_70
+gpu_name: Tesla V100-SXM2-16GB
+vram_gb_per_gpu: 16
+sm_count: 80
+
+# Reference SXM2 NV6 profile (driver 580+ with HBM2 clock tuning)
+driver_profile: proprietary_580_v100_unlock_exp
+hbm_gbps: [1075.86, 1101.59]
+gpc_mhz: 1530
+power_limit_watts: 300
+fp16_tflops: [103.6, 110.8]
+
+# 6-link NVLink 2.0 (NV6)
+interconnect: nvlink2_nv6
+nvlink_bricks_per_peer: 6
+nvlink_unidir_gbps: 145.4
+nvlink_bidir_gbps: 290.8
+pcie_gen3_unidir_gbps: 12.0
+
+# 1-hop adjacency list (all-to-all across 2 ranks)
+adjacency_1hop:
+  0: [1]
+  1: [0]
+max_relay_hops: 1
+
+# Dual-regime defaults
+default_prefill_strategy: mini_megamoe_w4a16
+default_decode_strategy: tp2_p2p_custom_allreduce
+shared_foreign_slots: 2
+helper_slot_mode: shared_banks
+num_banks: 2
+min_spill_tokens: 128
+capacity_factor: 1.15
+comm_sms: 8

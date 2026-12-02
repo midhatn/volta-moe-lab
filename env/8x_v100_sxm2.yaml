@@ -1,0 +1,46 @@
+profile_name: 8x_v100_sxm2
+world_size: 8
+gpu_arch: sm_70
+gpu_name: Tesla V100-SXM2-16GB
+vram_gb_per_gpu: 16
+sm_count: 80
+
+# Primary SXM2 Hybrid Cube-Mesh profile (8x V100-SXM2)
+driver_profile: proprietary_580_or_nvdriver
+hbm_gbps: [1075.0, 1075.0, 1075.0, 1075.0, 1075.0, 1075.0, 1075.0, 1075.0]
+fp16_tflops: [105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0]
+
+# Standard 8-GPU V100-SXM2 Hybrid Cube-Mesh (4x 1-hop NVLink neighbors per GPU; 1-2 bricks each)
+interconnect: nvlink2_hybrid_cube_mesh
+nvlink_unidir_gbps_1brick: 25.0
+nvlink_unidir_gbps_2brick: 50.0
+pcie_gen3_unidir_gbps: 12.0
+
+adjacency_1hop:
+  0: [1, 2, 3, 4]
+  1: [0, 2, 3, 5]
+  2: [0, 1, 3, 6]
+  3: [0, 1, 2, 7]
+  4: [0, 5, 6, 7]
+  5: [1, 4, 6, 7]
+  6: [2, 4, 5, 7]
+  7: [3, 4, 5, 6]
+max_relay_hops: 2
+
+# Optional PCIe-only 8-GPU override (if using 8x V100 PCIe + QuixiAI/nvdriver BAR1 P2P)
+pcie_nvdriver_override:
+  interconnect: pcie_gen3_nvdriver_bar1_p2p
+  unidir_gbps: 12.0
+  enable_bar1_p2p: true
+  shared_foreign_slots: 2
+  min_spill_tokens: 512
+
+# Dual-regime defaults
+default_prefill_strategy: mini_megamoe_w4a16_relay
+default_decode_strategy: hybrid_hot_tp_cold_ep
+shared_foreign_slots: 4
+helper_slot_mode: shared_banks
+num_banks: 2
+min_spill_tokens: 256
+capacity_factor: 1.12
+comm_sms: 10
