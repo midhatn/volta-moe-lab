@@ -15,10 +15,41 @@
 // `vml_p2p_allreduce_2shot_fp16`) are exported directly from their respective .cu files
 // so every __global__ launch stays within its own CUDA translation unit without requiring -rdc=true.
 
+namespace vml {
+cudaError_t persistent_megamoe_get_timeout_count(uint32_t* out);
+cudaError_t persistent_megamoe_reset_timeout_count();
+cudaError_t p2p_allreduce_get_timeout_count(uint32_t* out);
+cudaError_t p2p_allreduce_reset_timeout_count();
+}  // namespace vml
+
 extern "C" {
 
 int32_t vml_get_abi_version(void) {
   return 20261202;
+}
+
+int32_t vml_get_timeout_count(uint32_t* out_count) {
+  if (!out_count) return static_cast<int32_t>(cudaErrorInvalidValue);
+  uint32_t c_ext = 0u;
+  uint32_t c_mega = 0u;
+  uint32_t c_ar = 0u;
+  cudaError_t err = volta_tu_get_timeout_count(&c_ext);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = vml::persistent_megamoe_get_timeout_count(&c_mega);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = vml::p2p_allreduce_get_timeout_count(&c_ar);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  *out_count = c_ext + c_mega + c_ar;
+  return 0;
+}
+
+int32_t vml_reset_timeout_count(void) {
+  cudaError_t err = volta_tu_reset_timeout_count();
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = vml::persistent_megamoe_reset_timeout_count();
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = vml::p2p_allreduce_reset_timeout_count();
+  return static_cast<int32_t>(err);
 }
 
 int32_t vml_w4a16_grouped_gemm_fp16(

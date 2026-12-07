@@ -42,6 +42,7 @@ __global__ void volta_persistent_split_sm_megamoe_kernel(
   __shared__ half sA[32 * 24];
   __shared__ half sB[32 * 24];
   __shared__ float sC[32 * 32];
+  __shared__ int32_t s_slot_ready;
 
   const size_t wq_elems = static_cast<size_t>(N) * (K >> 3);
   const size_t sc_elems = static_cast<size_t>(N) * (K / group_size);
@@ -120,9 +121,14 @@ __global__ void volta_persistent_split_sm_megamoe_kernel(
     if (M_s <= 0) continue;
 
     if (threadIdx.x == 0) {
-      volta_spin_wait_ge_u32(local_slot_ready_flags + s, epoch, 100000000ULL);
+      const bool ok = volta_spin_wait_ge_u32(local_slot_ready_flags + s, epoch, 100000000ULL);
+      if (!ok) {
+        volta_record_timeout();
+      }
+      s_slot_ready = ok ? 1 : 0;
     }
     __syncthreads();
+    if (!s_slot_ready) return;
 
     const int32_t m_tiles = (M_s + 31) >> 5;
     const int32_t total_tiles = m_tiles * n_tiles;
@@ -150,6 +156,14 @@ __global__ void volta_persistent_split_sm_megamoe_kernel(
           sA, sB, sC);
     }
   }
+}
+
+cudaError_t persistent_megamoe_get_timeout_count(uint32_t* out) {
+  return volta_tu_get_timeout_count(out);
+}
+
+cudaError_t persistent_megamoe_reset_timeout_count() {
+  return volta_tu_reset_timeout_count();
 }
 
 }  // namespace vml

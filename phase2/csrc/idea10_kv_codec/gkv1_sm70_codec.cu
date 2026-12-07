@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 
 namespace vml2 {
 
@@ -55,9 +57,11 @@ __device__ __forceinline__ uint32_t read_u32_le(const uint8_t* src) {
          (static_cast<uint32_t>(src[3]) << 24);
 }
 
+constexpr int kMaxCudaDevices = 64;
 __constant__ uint32_t c_crc32_lut[256];
 __constant__ uint32_t c_crc32_zero_pow2[24][32];
-static bool g_crc_lut_ready = false;
+static std::atomic<bool> g_crc_lut_ready[kMaxCudaDevices];
+static std::mutex g_crc_lut_mutex;
 
 static uint32_t gf2_mat_times_host(const uint32_t mat[32], uint32_t vec) {
   uint32_t sum = 0U;
@@ -76,31 +80,58 @@ static void gf2_mat_square_host(uint32_t dst[32], const uint32_t src[32]) {
   }
 }
 
-void ensure_crc32_lut() {
-  if (g_crc_lut_ready) return;
-  uint32_t h_lut[256];
-  for (uint32_t i = 0; i < 256; ++i) {
-    uint32_t c = i;
-    for (int b = 0; b < 8; ++b) {
-      c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-    }
-    h_lut[i] = c;
+cudaError_t ensure_crc32_lut() {
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) return err;
+  if (dev < 0) return cudaErrorInvalidDevice;
+  if (dev < kMaxCudaDevices && g_crc_lut_ready[dev].load(std::memory_order_acquire)) {
+    return cudaSuccess;
   }
-  cudaMemcpyToSymbol(c_crc32_lut, h_lut, sizeof(h_lut));
 
-  // Precompute GF(2) zero-byte shift matrices for 2^k bytes (k = 0..23, up to 8 MiB chunks)
-  // so GPU threads run exact IEEE 802.3 crc32_combine with zero local arrays / zero stack spills.
-  uint32_t odd[32], even[32], h_pow2[24][32];
-  odd[0] = 0xEDB88320U;
-  for (int n = 1; n < 32; ++n) odd[n] = 1U << (n - 1);
-  gf2_mat_square_host(even, odd);       // 2 zero bits
-  gf2_mat_square_host(odd, even);       // 4 zero bits
-  gf2_mat_square_host(h_pow2[0], odd);  // 8 zero bits = 1 zero byte
-  for (int k = 1; k < 24; ++k) {
-    gf2_mat_square_host(h_pow2[k], h_pow2[k - 1]);
+  std::lock_guard<std::mutex> lock(g_crc_lut_mutex);
+  if (dev < kMaxCudaDevices && g_crc_lut_ready[dev].load(std::memory_order_relaxed)) {
+    return cudaSuccess;
   }
-  cudaMemcpyToSymbol(c_crc32_zero_pow2, h_pow2, sizeof(h_pow2));
-  g_crc_lut_ready = true;
+
+  static bool h_tables_ready = false;
+  static uint32_t h_lut[256];
+  static uint32_t h_pow2[24][32];
+  if (!h_tables_ready) {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int b = 0; b < 8; ++b) {
+        c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+      }
+      h_lut[i] = c;
+    }
+    // Precompute GF(2) zero-byte shift matrices for 2^k bytes (k = 0..23, up to 8 MiB chunks)
+    // so GPU threads run exact IEEE 802.3 crc32_combine with zero local arrays / zero stack spills.
+    uint32_t odd[32], even[32];
+    odd[0] = 0xEDB88320U;
+    for (int n = 1; n < 32; ++n) odd[n] = 1U << (n - 1);
+    gf2_mat_square_host(even, odd);       // 2 zero bits
+    gf2_mat_square_host(odd, even);       // 4 zero bits
+    gf2_mat_square_host(h_pow2[0], odd);  // 8 zero bits = 1 zero byte
+    for (int k = 1; k < 24; ++k) {
+      gf2_mat_square_host(h_pow2[k], h_pow2[k - 1]);
+    }
+    h_tables_ready = true;
+  }
+
+  err = cudaMemcpyToSymbol(c_crc32_lut, h_lut, sizeof(h_lut));
+  if (err != cudaSuccess) return err;
+  err = cudaMemcpyToSymbol(c_crc32_zero_pow2, h_pow2, sizeof(h_pow2));
+  if (err != cudaSuccess) return err;
+  // Ensure constant-memory uploads on stream 0 are visible to non-blocking streams
+  // before publishing the per-device ready flag.
+  err = cudaStreamSynchronize(nullptr);
+  if (err != cudaSuccess) return err;
+
+  if (dev < kMaxCudaDevices) {
+    g_crc_lut_ready[dev].store(true, std::memory_order_release);
+  }
+  return cudaSuccess;
 }
 
 __device__ __forceinline__ uint32_t gf2_mat_vec_dev(int pow2_k, uint32_t vec) {
@@ -484,7 +515,8 @@ int32_t gkv1_ws_create_launch(
     int32_t num_lanes,
     Gkv1GpuWorkspace** out_ws) {
   if (!out_ws || max_raw_bytes <= 0 || num_lanes <= 0 || num_lanes > 128) return -22;
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   Gkv1GpuWorkspace* ws = new Gkv1GpuWorkspace{};
   ws->max_raw_bytes = max_raw_bytes;
   ws->num_lanes = num_lanes;
@@ -535,7 +567,8 @@ int32_t gkv1_encode_gpu_launch(
     uint32_t* h_crc_in_out,
     uintptr_t stream_handle) {
   if (!ws || num_bytes < 0 || num_bytes > ws->max_raw_bytes) return -22;
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
 
   cudaMemsetAsync(ws->d_hist, 0, 256 * sizeof(uint32_t), stream);
@@ -576,7 +609,8 @@ int32_t gkv1_decode_gpu_launch(
     uint32_t* h_crc_out,
     uintptr_t stream_handle) {
   if (!ws || pkt_len < (6 + 512 + 8 * ws->num_lanes)) return -22;
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
 
   vml2_rans32_parse_header_kernel<<<1, 1, 0, stream>>>(
@@ -611,7 +645,8 @@ int32_t gkv1_crc32_launch(
     int32_t num_bytes,
     uint32_t* d_crc_out,
     uintptr_t stream_handle) {
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
   vml2_crc32_lut_kernel<<<1, 1, 0, stream>>>(d_data, num_bytes, d_crc_out);
   return static_cast<int32_t>(cudaGetLastError());
@@ -1088,7 +1123,8 @@ int32_t gkv1_batch_ws_create_launch(
       num_lanes < 1 || num_lanes > 128) {
     return -22;
   }
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   Gkv1BatchGpuWorkspace* ws = new Gkv1BatchGpuWorkspace();
   ws->max_pages = max_pages;
   ws->max_raw_bytes_per_page = max_raw_bytes_per_page;
@@ -1150,7 +1186,8 @@ int32_t gkv1_batch_encode_kv_gpu_launch(
   }
   const int32_t raw_bytes = num_rows * num_cols * 2;
   if (raw_bytes > ws->max_raw_bytes_per_page) return -22;
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
 
   vml2_gkv1_batch_encode_fused_kernel<<<num_pages, kBatchCtaThreads, 0, stream>>>(
@@ -1196,7 +1233,8 @@ int32_t gkv1_batch_decode_kv_gpu_launch(
   }
   const int32_t raw_bytes = num_rows * num_cols * 2;
   if (raw_bytes > ws->max_raw_bytes_per_page) return -22;
-  ensure_crc32_lut();
+  cudaError_t lut_err = ensure_crc32_lut();
+  if (lut_err != cudaSuccess) return static_cast<int32_t>(lut_err);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
 
   cudaMemsetAsync(ws->d_crc_errors, 0, sizeof(int32_t), stream);

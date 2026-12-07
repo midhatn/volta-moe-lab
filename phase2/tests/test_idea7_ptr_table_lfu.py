@@ -177,9 +177,95 @@ def test_gpu_1cta_ptr_table_patch() -> None:
     torch.cuda.synchronize()
     assert int(err_dev.item()) == 1, f"Expected verify kernel to catch 1 bit corruption, got {err_dev.item()}"
 
-    print(f"PASS GPU Idea 7 (1-CTA vml2_patch_expert_ptr_table, E={E}, multi-chunk + negative check): OK")
+    # Regression check (Bug #1): device-resident ops array with num_ops > 256 (boundary 257, 384, 512)
+    # must update EVERY entry >= 256 in vml2_patch_expert_ptr_table_dev_kernel via block-stride loop.
+    for n_ops in (257, 384, 512):
+        dev_tbl = Sm70ExpertPtrTable(num_experts=n_ops, device="cuda:0", native=native)
+        dev_ops = [
+            Sm70PtrPatchOpC(
+                expert_id=e,
+                slot_id=e,
+                new_is_hbm=1 if (e % 3 == 0) else 0,
+                pad0=0,
+                w1_ptr=0x100000 + e * 64,
+                w1_scale_ptr=0x200000 + e * 64,
+                w2_ptr=0x300000 + e * 64,
+                w2_scale_ptr=0x400000 + e * 64,
+                w1_zp_ptr=0,
+                w2_zp_ptr=0,
+                generation=10 + (e & 7),
+            )
+            for e in range(n_ops)
+        ]
+        raw_ops = bytes((Sm70PtrPatchOpC * n_ops)(*dev_ops))
+        ops_dev_buf = torch.frombuffer(bytearray(raw_ops), dtype=torch.uint8).to("cuda:0").contiguous()
+        native.patch_expert_ptr_table_device(
+            table_ptr=dev_tbl.table.data_ptr(),
+            mask_ptr=dev_tbl.hbm_mask.data_ptr(),
+            num_experts=n_ops,
+            mask_words=dev_tbl.mask_words,
+            ops_dev_ptr=ops_dev_buf.data_ptr(),
+            num_ops=n_ops,
+        )
+        err_dev.zero_()
+        native.verify_expert_ptr_table(
+            dev_tbl.table.data_ptr(),
+            dev_tbl.hbm_mask.data_ptr(),
+            n_ops,
+            dev_tbl.mask_words,
+            err_dev.data_ptr(),
+        )
+        torch.cuda.synchronize()
+        assert int(err_dev.item()) == 0, (
+            f"Device patch verify failed for num_ops={n_ops}: errors={err_dev.item()}"
+        )
+        host_dev_tbl = dev_tbl.table.view(n_ops, 8).cpu()
+        host_dev_mask = [int(x) & 0xFFFFFFFFFFFFFFFF for x in dev_tbl.hbm_mask.cpu().tolist()]
+        for e in range(n_ops):
+            assert int(host_dev_tbl[e, 0].item()) == 0x100000 + e * 64, (
+                f"num_ops={n_ops}: truncated table entry at expert {e}"
+            )
+            assert int(host_dev_tbl[e, 7].item()) == 10 + (e & 7)
+            expected_bit = 1 if (e % 3 == 0) else 0
+            got_bit = (host_dev_mask[e >> 6] >> (e & 63)) & 1
+            assert got_bit == expected_bit, f"num_ops={n_ops}: mask mismatch at expert {e}"
+
+    print(
+        f"PASS GPU Idea 7 (1-CTA vml2_patch_expert_ptr_table, E={E} + dev num_ops=257/384/512 + negative check): OK"
+    )
+
+
+def test_ptr_patch_op_large_batch_layout_cpu() -> None:
+    """Pure-CPU contract test for device-buffer patch arrays exceeding 256 ops (257, 384, 512)."""
+    import ctypes
+
+    for n_ops in (257, 384, 512):
+        arr = (Sm70PtrPatchOpC * n_ops)(
+            *(
+                Sm70PtrPatchOpC(
+                    expert_id=e,
+                    slot_id=e,
+                    new_is_hbm=1 if (e % 3 == 0) else 0,
+                    pad0=0,
+                    w1_ptr=0x100000 + e * 64,
+                    w1_scale_ptr=0x200000 + e * 64,
+                    w2_ptr=0x300000 + e * 64,
+                    w2_scale_ptr=0x400000 + e * 64,
+                    w1_zp_ptr=0,
+                    w2_zp_ptr=0,
+                    generation=10 + (e & 7),
+                )
+                for e in range(n_ops)
+            )
+        )
+        assert ctypes.sizeof(arr) == n_ops * 80
+        assert arr[256].expert_id == 256
+        assert arr[n_ops - 1].expert_id == n_ops - 1
+        assert arr[n_ops - 1].w1_ptr == 0x100000 + (n_ops - 1) * 64
+    print("PASS CPU Idea 7 (Sm70PtrPatchOpC device-batch layout for 257/384/512 ops): OK")
 
 
 if __name__ == "__main__":
     test_lfu_cache_zipf_and_tla_invariants()
+    test_ptr_patch_op_large_batch_layout_cpu()
     test_gpu_1cta_ptr_table_patch()

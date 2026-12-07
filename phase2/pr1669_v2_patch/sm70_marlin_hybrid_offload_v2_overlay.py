@@ -91,6 +91,7 @@ class GpuLfuMarlinHybridOverlay:
         experts: Any,
         num_lfu_slots: int = 8,
         copy_gate: Optional[CopyEngineGate] = None,
+        promote_budget: int = 4,
     ) -> None:
         import torch
 
@@ -98,6 +99,7 @@ class GpuLfuMarlinHybridOverlay:
         self.experts = experts
         self.device = offload_state.local_to_hot.device
         self.num_lfu_slots = min(int(num_lfu_slots), int(offload_state.num_cold))
+        self.promote_budget = max(0, int(promote_budget))
         self.copy_gate = copy_gate if copy_gate is not None else CopyEngineGate()
 
         self.cache = LfuColdSlotCache(
@@ -133,6 +135,7 @@ class GpuLfuMarlinHybridOverlay:
 
         self.pcie_expert_copies_saved = 0
         self.pcie_expert_copies_issued = 0
+        self.d2d_promotions = 0
         self._init_ptr_table(offload_state)
 
     def _init_ptr_table(self, st: Any) -> None:
@@ -156,19 +159,105 @@ class GpuLfuMarlinHybridOverlay:
             )
         self.ptr_table.apply_patches(ops)
 
-    def _copy_cold_to_lfu_slot(self, cold_local_idx: int, slot: int, stream) -> None:
-        import torch
+    def _copy_chunk_guarded(
+        self,
+        pool: Any,
+        bank_idx: int,
+        chunk_cold_ids: Sequence[int],
+        *,
+        non_blocking: bool = True,
+    ) -> None:
+        with self.copy_gate.acquire_offload_batch():
+            pool.copy_chunk_to_bank(bank_idx, chunk_cold_ids, self.state, non_blocking=non_blocking)
+            if non_blocking and self.copy_gate.has_peer_activity():
+                pool.h2d_stream.synchronize()
 
+    def _copy_bank_slot_to_lfu_d2d(
+        self,
+        pool: Any,
+        bank_idx: int,
+        bank_slot_i: int,
+        lfu_slot: int,
+    ) -> None:
+        """Zero-PCIe HBM2 Device-to-Device promotion from the resident staging bank slot."""
+        self.lfu_w1[lfu_slot].copy_(pool.w1_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.lfu_w2[lfu_slot].copy_(pool.w2_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.lfu_w1s[lfu_slot].copy_(pool.w1_scale_banks[bank_idx][bank_slot_i], non_blocking=True)
+        self.lfu_w2s[lfu_slot].copy_(pool.w2_scale_banks[bank_idx][bank_slot_i], non_blocking=True)
+        w1_zp_banks = getattr(pool, "w1_zp_banks", None)
+        w2_zp_banks = getattr(pool, "w2_zp_banks", None)
+        if self.lfu_w1zp is not None and w1_zp_banks is not None:
+            self.lfu_w1zp[lfu_slot].copy_(w1_zp_banks[bank_idx][bank_slot_i], non_blocking=True)
+        if self.lfu_w2zp is not None and w2_zp_banks is not None:
+            self.lfu_w2zp[lfu_slot].copy_(w2_zp_banks[bank_idx][bank_slot_i], non_blocking=True)
+
+    def _promote_chunk_d2d(
+        self,
+        pool: Any,
+        bank_idx: int,
+        chunk_cold_ids: Sequence[int],
+        promote_targets: Dict[int, int],
+        protected: set[int],
+        stream: Any = None,
+    ) -> int:
+        """Promote recurring misses via HBM2->HBM2 D2D copy while `bank_idx` is resident."""
+        if not promote_targets or self.num_lfu_slots <= 0:
+            return 0
         st = self.state
-        with torch.cuda.stream(stream):
-            self.lfu_w1[slot].copy_(st.cold_w1[cold_local_idx], non_blocking=True)
-            self.lfu_w2[slot].copy_(st.cold_w2[cold_local_idx], non_blocking=True)
-            self.lfu_w1s[slot].copy_(st.cold_w1_scale[cold_local_idx], non_blocking=True)
-            self.lfu_w2s[slot].copy_(st.cold_w2_scale[cold_local_idx], non_blocking=True)
-            if self.lfu_w1zp is not None and st.cold_w1_zp is not None:
-                self.lfu_w1zp[slot].copy_(st.cold_w1_zp[cold_local_idx], non_blocking=True)
-            if self.lfu_w2zp is not None and st.cold_w2_zp is not None:
-                self.lfu_w2zp[slot].copy_(st.cold_w2_zp[cold_local_idx], non_blocking=True)
+        promoted_cnt = 0
+        promote_ops: List[Sm70PtrPatchOpC] = []
+        for bank_slot_i, cold_local in enumerate(chunk_cold_ids):
+            miss_e = promote_targets.pop(int(cold_local), None)
+            if miss_e is None:
+                continue
+            res = self.cache.begin_promote(miss_e, protected=protected)
+            if res is None:
+                continue
+            lfu_slot, evicted = res
+            if evicted >= 0:
+                ev_cslot = int(st.local_to_cold[evicted].item())
+                # TLA+ PatchBeforeOverwrite: demote evicted pointer BEFORE D2D writes slot!
+                self.ptr_table.apply_patches(
+                    [
+                        Sm70PtrPatchOpC(
+                            expert_id=evicted,
+                            slot_id=ev_cslot,
+                            new_is_hbm=0,
+                            pad0=0,
+                            w1_ptr=st.cold_w1.data_ptr(),
+                            w1_scale_ptr=st.cold_w1_scale.data_ptr(),
+                            w2_ptr=st.cold_w2.data_ptr(),
+                            w2_scale_ptr=st.cold_w2_scale.data_ptr(),
+                            w1_zp_ptr=0,
+                            w2_zp_ptr=0,
+                            generation=self.cache.generation[evicted],
+                        )
+                    ],
+                    stream=stream,
+                )
+
+            self._copy_bank_slot_to_lfu_d2d(pool, bank_idx, bank_slot_i, lfu_slot)
+            self.d2d_promotions += 1
+            promoted_cnt += 1
+            self.cache.finish_promote(miss_e, lfu_slot)
+            promote_ops.append(
+                Sm70PtrPatchOpC(
+                    expert_id=miss_e,
+                    slot_id=lfu_slot,
+                    new_is_hbm=1,
+                    pad0=0,
+                    w1_ptr=self.lfu_w1[lfu_slot].data_ptr(),
+                    w1_scale_ptr=self.lfu_w1s[lfu_slot].data_ptr(),
+                    w2_ptr=self.lfu_w2[lfu_slot].data_ptr(),
+                    w2_scale_ptr=self.lfu_w2s[lfu_slot].data_ptr(),
+                    w1_zp_ptr=self.lfu_w1zp[lfu_slot].data_ptr() if self.lfu_w1zp is not None else 0,
+                    w2_zp_ptr=self.lfu_w2zp[lfu_slot].data_ptr() if self.lfu_w2zp is not None else 0,
+                    generation=self.cache.generation[miss_e],
+                )
+            )
+        if promote_ops:
+            self.ptr_table.apply_patches(promote_ops, stream=stream)
+        return promoted_cnt
 
     def apply_forward(
         self,
@@ -260,11 +349,36 @@ class GpuLfuMarlinHybridOverlay:
         lfu_pair_idx = cold_idx[hit_mask]
         miss_pair_idx = cold_idx[~hit_mask]
 
+        has_miss = miss_pair_idx.numel() > 0
+        def_s = torch.cuda.current_stream(self.device)
+        chunks = []
+        base_bank = pool.bank_index(st.layer_id)
+        num_banks = max(1, int(getattr(pool, "num_banks", 1)))
+        ev0 = None
+
+        # Pre-stage first cold-miss chunk asynchronously on h2d_stream behind LFU compute
+        if has_miss:
+            miss_cold_slots = cold_slot[miss_pair_idx].to(torch.int32)
+            chunks = self.experts._prepare_cold_chunks(miss_cold_slots)
+            x_miss = flat_x[miss_pair_idx].contiguous()
+            w_miss = flat_w[miss_pair_idx].unsqueeze(1).contiguous()
+            tok_miss = flat_tok[miss_pair_idx]
+            if chunks:
+                prep_ev = torch.cuda.Event()
+                prep_ev.record(def_s)
+                with torch.cuda.stream(pool.h2d_stream):
+                    pool.h2d_stream.wait_event(prep_ev)
+                    self._copy_chunk_guarded(pool, base_bank, chunks[0][0], non_blocking=True)
+                self.pcie_expert_copies_issued += len(chunks[0][0])
+                ev0 = torch.cuda.Event()
+                ev0.record(pool.h2d_stream)
+
         # 2a. Execute LFU-cached cold experts directly from persistent HBM2 LFU slots!
         if lfu_pair_idx.numel() > 0:
             lfu_slots_list = [
-                self.cache.expert_to_cache_slot[int(e)]
-                for e in flat_eid[lfu_pair_idx].cpu().tolist()
+                self.cache.expert_to_cache_slot[e]
+                for e in cold_eids_host
+                if e in lfu_hits_set
             ]
             lfu_slot_ids = torch.tensor(lfu_slots_list, dtype=torch.int32, device=self.device).unsqueeze(1)
             y_lfu = torch.empty((lfu_pair_idx.numel(), K), dtype=output.dtype, device=self.device)
@@ -297,22 +411,35 @@ class GpuLfuMarlinHybridOverlay:
             )
             output.index_add_(0, flat_tok[lfu_pair_idx], y_lfu)
 
-        # 2b. Stream true PCIe misses under CopyEngineGate, execute, and promote hot-tail misses
-        if miss_pair_idx.numel() > 0:
-            miss_cold_slots = cold_slot[miss_pair_idx].to(torch.int32)
-            chunks = self.experts._prepare_cold_chunks(miss_cold_slots)
-            x_miss = flat_x[miss_pair_idx].contiguous()
-            w_miss = flat_w[miss_pair_idx].unsqueeze(1).contiguous()
-            tok_miss = flat_tok[miss_pair_idx]
-            bank = pool.bank_index(st.layer_id)
-            for chunk_cold_ids, perm_sub, slot_ids_sub in chunks:
-                with self.copy_gate.acquire_offload_batch():
-                    pool.copy_chunk_to_bank(bank, chunk_cold_ids, st, non_blocking=False)
-                self.pcie_expert_copies_issued += len(chunk_cold_ids)
+        # 2b. Execute async PCIe misses and promote hot-tail misses via ZERO-PCIe HBM2 D2D copy
+        if has_miss and chunks:
+            protected = set(uniq_cold_eids)
+            promote_targets: Dict[int, int] = {
+                int(st.local_to_cold[miss_e].item()): miss_e
+                for miss_e in pcie_misses[: self.promote_budget]
+            }
+            if ev0 is not None:
+                def_s.wait_event(ev0)
+            bank_done_ev: List[Optional[Any]] = [None] * num_banks
+            for c_idx, (chunk_cold_ids, perm_sub, slot_ids_sub) in enumerate(chunks):
+                cur_bank = (base_bank + c_idx) % num_banks
+                next_ev = None
+                if c_idx + 1 < len(chunks) and num_banks > 1:
+                    nxt_bank = (base_bank + c_idx + 1) % num_banks
+                    nxt_eids = chunks[c_idx + 1][0]
+                    with torch.cuda.stream(pool.h2d_stream):
+                        prev_done = bank_done_ev[nxt_bank]
+                        if prev_done is not None:
+                            pool.h2d_stream.wait_event(prev_done)
+                        self._copy_chunk_guarded(pool, nxt_bank, nxt_eids, non_blocking=True)
+                    self.pcie_expert_copies_issued += len(nxt_eids)
+                    next_ev = torch.cuda.Event()
+                    next_ev.record(pool.h2d_stream)
+
                 sub_out = torch.empty((perm_sub.numel(), K), dtype=output.dtype, device=self.device)
                 self.experts._run_cold_marlin(
                     pool=pool,
-                    bank_idx=bank,
+                    bank_idx=cur_bank,
                     x_sub=x_miss[perm_sub],
                     slot_ids_sub=slot_ids_sub,
                     w_sub=w_miss[perm_sub],
@@ -325,49 +452,31 @@ class GpuLfuMarlinHybridOverlay:
                 )
                 output.index_add_(0, tok_miss[perm_sub], sub_out)
 
-        # 3. Promote recurring misses into persistent LFU slots + 1-CTA pointer-table patch
-        protected = set(uniq_cold_eids)
-        patch_ops: List[Sm70PtrPatchOpC] = []
-        for miss_e in pcie_misses[:4]:
-            res = self.cache.begin_promote(miss_e, protected=protected)
-            if res is None:
-                continue
-            slot, evicted = res
-            if evicted >= 0:
-                ev_cslot = int(st.local_to_cold[evicted].item())
-                patch_ops.append(
-                    Sm70PtrPatchOpC(
-                        expert_id=evicted, slot_id=ev_cslot, new_is_hbm=0, pad0=0,
-                        w1_ptr=st.cold_w1.data_ptr(), w1_scale_ptr=st.cold_w1_scale.data_ptr(),
-                        w2_ptr=st.cold_w2.data_ptr(), w2_scale_ptr=st.cold_w2_scale.data_ptr(),
-                        w1_zp_ptr=0, w2_zp_ptr=0, generation=self.cache.generation[evicted],
-                    )
+                # Promote directly from resident staging bank (0 extra PCIe bytes, 0 host sync!)
+                self._promote_chunk_d2d(
+                    pool=pool,
+                    bank_idx=cur_bank,
+                    chunk_cold_ids=chunk_cold_ids,
+                    promote_targets=promote_targets,
+                    protected=protected,
+                    stream=def_s,
                 )
-            if patch_ops:
-                # TLA+ PatchBeforeOverwrite: demote evicted pointer BEFORE DMA writes slot!
-                self.ptr_table.apply_patches(patch_ops)
-                patch_ops.clear()
+                done_ev = torch.cuda.Event()
+                done_ev.record(def_s)
+                bank_done_ev[cur_bank] = done_ev
 
-            cold_idx_local = int(st.local_to_cold[miss_e].item())
-            with self.copy_gate.acquire_offload_batch():
-                self._copy_cold_to_lfu_slot(cold_idx_local, slot, pool.h2d_stream)
-                pool.h2d_stream.synchronize()
+                if c_idx + 1 < len(chunks) and num_banks == 1:
+                    nxt_eids = chunks[c_idx + 1][0]
+                    with torch.cuda.stream(pool.h2d_stream):
+                        pool.h2d_stream.wait_event(done_ev)
+                        self._copy_chunk_guarded(pool, cur_bank, nxt_eids, non_blocking=True)
+                    self.pcie_expert_copies_issued += len(nxt_eids)
+                    next_ev = torch.cuda.Event()
+                    next_ev.record(pool.h2d_stream)
 
-            self.cache.finish_promote(miss_e, slot)
-            patch_ops.append(
-                Sm70PtrPatchOpC(
-                    expert_id=miss_e, slot_id=slot, new_is_hbm=1, pad0=0,
-                    w1_ptr=self.lfu_w1[slot].data_ptr(),
-                    w1_scale_ptr=self.lfu_w1s[slot].data_ptr(),
-                    w2_ptr=self.lfu_w2[slot].data_ptr(),
-                    w2_scale_ptr=self.lfu_w2s[slot].data_ptr(),
-                    w1_zp_ptr=self.lfu_w1zp[slot].data_ptr() if self.lfu_w1zp is not None else 0,
-                    w2_zp_ptr=self.lfu_w2zp[slot].data_ptr() if self.lfu_w2zp is not None else 0,
-                    generation=self.cache.generation[miss_e],
-                )
-            )
-        if patch_ops:
-            self.ptr_table.apply_patches(patch_ops)
+                if next_ev is not None:
+                    def_s.wait_event(next_ev)
+
         self.cache.check_invariants()
         return output
 

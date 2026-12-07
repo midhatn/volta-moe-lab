@@ -49,7 +49,10 @@ __global__ void volta_llep_plan_kernel(
   if (threadIdx.x != 0 || blockIdx.x != 0) return;
 
   for (int r = 0; r < world_size; ++r) {
-    volta_spin_wait_ge_u32(local_count_flags + r, epoch, 50000000ULL);
+    if (!volta_spin_wait_ge_u32(local_count_flags + r, epoch, 50000000ULL)) {
+      volta_record_timeout();
+      return;
+    }
   }
 
   plan->world_size = world_size;
