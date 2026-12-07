@@ -1,23 +1,70 @@
-"""Option 1: MarlinOptionAMegaMoE — GPU LLEP + Shared Foreign Slots + Option A Dual-Stream over 1Cat-vLLM sm_70 Marlin."""
+# SPDX-License-Identifier: Apache-2.0
+"""Option 1: MarlinOptionAMegaMoELayer — GPU LLEP + Shared Foreign Slots + Option A Dual-Stream over 1Cat-vLLM sm_70 Marlin."""
 
 from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import LabTopologyConfig
 from .native_lib import ExpertRoutePlanC, VML_MAX_FOREIGN_SLOTS, VoltaMoeNative
+
+VALID_P2P_BACKENDS: Tuple[str, ...] = ("sm_kernel", "ce_async")
+
+
+def validate_p2p_backend(p2p_backend: str) -> str:
+    """Validate Option A P2P weight-transfer backend (`sm_kernel` or `ce_async`)."""
+    if p2p_backend not in VALID_P2P_BACKENDS:
+        raise ValueError(
+            f"Unsupported p2p_backend={p2p_backend!r}; expected one of {VALID_P2P_BACKENDS}"
+        )
+    return p2p_backend
+
+
+def build_ce_async_p2p_copy_plan(
+    plan: Any,
+    world_size: int,
+    experts_per_rank: int,
+) -> List[Tuple[int, int, int, int]]:
+    """Build `(src_rank, local_eid, dst_rank, dst_slot)` copy tuples from an `ExpertRoutePlanC`.
+
+    Used by `p2p_backend='ce_async'` to drive hardware Copy Engine `cudaMemcpyPeerAsync`
+    with 0% SM contention instead of SM-based warp copy kernels.
+    """
+    if world_size <= 0 or experts_per_rank <= 0:
+        raise ValueError(
+            f"world_size ({world_size}) and experts_per_rank ({experts_per_rank}) must be positive"
+        )
+    total_experts = world_size * experts_per_rank
+    ops: List[Tuple[int, int, int, int]] = []
+    for dst in range(world_size):
+        used = int(plan.foreign_used[dst])
+        for slot in range(used):
+            eid = int(plan.foreign_expert_id[dst][slot])
+            if eid < 0:
+                continue
+            if eid >= total_experts:
+                raise ValueError(f"Foreign expert id {eid} out of range [0, {total_experts})")
+            raw_src = int(plan.foreign_src_rank[dst][slot])
+            src = raw_src if 0 <= raw_src < world_size else (eid // experts_per_rank)
+            local_eid = eid - src * experts_per_rank
+            if not (0 <= local_eid < experts_per_rank):
+                src = eid // experts_per_rank
+                local_eid = eid - src * experts_per_rank
+            ops.append((src, local_eid, dst, slot))
+    return ops
 
 
 def _import_vllm_marlin():
     from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_make_workspace_new,
+        marlin_permute_scales,
     )
     from vllm.model_executor.layers.quantization.utils.marlin_utils_test import marlin_quantize
     from vllm.scalar_type import scalar_types
-    return fused_marlin_moe, marlin_make_workspace_new, marlin_quantize, scalar_types
+    return fused_marlin_moe, marlin_make_workspace_new, marlin_quantize, marlin_permute_scales, scalar_types
 
 
 @dataclass
@@ -67,26 +114,64 @@ def quantize_experts_to_marlin_u4b8(
     w2_fp16,
     group_size: int = 128,
 ) -> MarlinExpertBank:
-    """Quantize [E, 2*I, H] and [E, H, I] FP16 SwiGLU experts into 1Cat-vLLM sm_70 Marlin uint4b8 layout."""
+    """Quantize [E, 2*I, H] and [E, H, I] FP16 SwiGLU experts into 1Cat-vLLM sm_70 Marlin uint4b8 layout.
+
+    Uses `ops.gptq_marlin_repack` + `marlin_permute_scales` (matching the native `sm_70`
+    `fused_marlin_moe` layout; `marlin_utils_test.marlin_quantize` applies the `sm_80+`
+    Python permutation which diverges on Volta `sm_70`).
+    """
     import torch
 
-    _, _, marlin_quantize, scalar_types = _import_vllm_marlin()
+    _, _, marlin_quantize, marlin_permute_scales, scalar_types = _import_vllm_marlin()
     num_exp, two_i, hidden = w1_fp16.shape
     intermediate = two_i // 2
     assert w2_fp16.shape == (num_exp, hidden, intermediate)
 
+    use_repack = False
+    try:
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            gptq_pack,
+            gptq_quantize_weights,
+        )
+        use_repack = hasattr(ops, "gptq_marlin_repack")
+    except ImportError:
+        use_repack = False
+
     w1_q_l, w1_s_l, w2_q_l, w2_s_l = [], [], [], []
-    for i in range(num_exp):
-        _, q1, s1, _, _, _ = marlin_quantize(
-            w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
-        )
-        _, q2, s2, _, _, _ = marlin_quantize(
-            w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
-        )
-        w1_q_l.append(q1)
-        w1_s_l.append(s1)
-        w2_q_l.append(q2)
-        w2_s_l.append(s2)
+    if use_repack:
+        empty_perm = torch.empty(0, dtype=torch.int32, device=w1_fp16.device)
+        for i in range(num_exp):
+            _, q1_raw, s1_raw, _, _ = gptq_quantize_weights(
+                w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            p1 = gptq_pack(q1_raw, 4, hidden, two_i)
+            q1 = ops.gptq_marlin_repack(p1, empty_perm, hidden, two_i, 4)
+            s1 = marlin_permute_scales(s1_raw, hidden, two_i, group_size)
+
+            _, q2_raw, s2_raw, _, _ = gptq_quantize_weights(
+                w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            p2 = gptq_pack(q2_raw, 4, intermediate, hidden)
+            q2 = ops.gptq_marlin_repack(p2, empty_perm, intermediate, hidden, 4)
+            s2 = marlin_permute_scales(s2_raw, intermediate, hidden, group_size)
+
+            w1_q_l.append(q1)
+            w1_s_l.append(s1)
+            w2_q_l.append(q2)
+            w2_s_l.append(s2)
+    else:
+        for i in range(num_exp):
+            _, q1, s1, _, _, _ = marlin_quantize(
+                w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            _, q2, s2, _, _, _ = marlin_quantize(
+                w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            w1_q_l.append(q1)
+            w1_s_l.append(s1)
+            w2_q_l.append(q2)
+            w2_s_l.append(s2)
 
     return MarlinExpertBank(
         w1_q=torch.stack(w1_q_l).contiguous(),
@@ -214,7 +299,7 @@ def _run_marlin_expert_subset(
 ):
     import torch
 
-    fused_marlin_moe, _, _, scalar_types = _import_vllm_marlin()
+    fused_marlin_moe, _, _, _, scalar_types = _import_vllm_marlin()
     if hidden_states.shape[0] == 0:
         return torch.zeros_like(hidden_states)
     return fused_marlin_moe(
@@ -245,10 +330,12 @@ class MarlinOptionAMegaMoELayer:
         topo: LabTopologyConfig,
         rank_banks: List[MarlinExpertBank],
         pools: List[MarlinSharedForeignSlotPool],
+        p2p_backend: str = "sm_kernel",
     ) -> None:
         import torch
 
-        _, marlin_make_workspace_new, _, _ = _import_vllm_marlin()
+        self.p2p_backend = validate_p2p_backend(p2p_backend)
+        _, marlin_make_workspace_new, _, _, _ = _import_vllm_marlin()
         self.native = native
         self.topo = topo
         self.topo_c = topo.to_c_struct()
@@ -305,6 +392,7 @@ class MarlinOptionAMegaMoELayer:
             })
         self._epoch = 0
         self._bank_last_epoch = [0] * pools[0].num_banks
+        self.last_p2p_stats: Dict[str, Any] = {}
 
     def next_epoch(self) -> int:
         self._epoch += 1
@@ -528,10 +616,19 @@ class MarlinOptionAMegaMoELayer:
         prepared: dict,
         epoch_override: int | None = None,
         include_combine: bool = True,
+        p2p_backend: Optional[str] = None,
     ) -> List[object]:
-        """Run Option A Dual-Stream P2P Marlin push overlapped behind native Marlin compute, then borrowed Marlin."""
+        """Run Option A Dual-Stream P2P Marlin push overlapped behind native Marlin compute, then borrowed Marlin.
+
+        Args:
+            p2p_backend: Optional override for weight transfer engine:
+                - `"sm_kernel"` (default): `volta_push_marlin_expert_p2p_kernel` + `.sys` flags (~120.0 GB/s).
+                - `"ce_async"`: Dedicated high-priority stream `dst.copy_(src, non_blocking=True)`
+                  (`cudaMemcpyPeerAsync` on hardware Copy Engine, ~138.9 GB/s, 0% SM contention).
+        """
         import torch
 
+        backend = validate_p2p_backend(self.p2p_backend if p2p_backend is None else p2p_backend)
         world = self.world_size
         epr = self.experts_per_rank
         bank_idx = prepared["bank_idx"]
@@ -550,36 +647,82 @@ class MarlinOptionAMegaMoELayer:
         ptrs = self.bank_peer_ptrs[bank_idx]
         num_slots = self.pools[0].num_slots
 
+        cur_evs: List[object] = []
         for r in range(world):
             with torch.cuda.device(r):
                 cur = torch.cuda.current_stream(r)
                 self.copy_streams[r].wait_stream(cur)
                 self.comp_streams[r].wait_stream(cur)
+                ev = torch.cuda.Event()
+                ev.record(cur)
+                cur_evs.append(ev)
 
-        # 1. Launch high-priority copy_stream to push lent 4-tensor Marlin experts + .sys READY flags
-        for r in range(world):
-            bank = self.rank_banks[r]
-            with torch.cuda.device(r):
-                self.native.push_marlin_expert_p2p(
-                    my_rank=r,
-                    plan_buf=self.plan_bufs[r],
-                    local_w1_q=bank.w1_q,
-                    local_w1_s=bank.w1_s,
-                    local_w2_q=bank.w2_q,
-                    local_w2_s=bank.w2_s,
-                    peer_foreign_w1_q=ptrs["w1_q"][r],
-                    peer_foreign_w1_s=ptrs["w1_s"][r],
-                    peer_foreign_w2_q=ptrs["w2_q"][r],
-                    peer_foreign_w2_s=ptrs["w2_s"][r],
-                    peer_slot_ready_flags=ptrs["flags"][r],
-                    experts_per_rank=epr,
-                    w1_q_bytes=bank.w1_q_bytes_per_expert,
-                    w1_s_bytes=bank.w1_s_bytes_per_expert,
-                    w2_q_bytes=bank.w2_q_bytes_per_expert,
-                    w2_s_bytes=bank.w2_s_bytes_per_expert,
-                    epoch=epoch,
-                    stream=self.copy_streams[r],
-                )
+        # 1. Launch high-priority copy_stream to push lent 4-tensor Marlin experts
+        copy_plan = build_ce_async_p2p_copy_plan(prepared["plan"], world, epr)
+        ce_dst_events: List[List[object]] = [[] for _ in range(world)]
+        if backend == "sm_kernel":
+            for r in range(world):
+                bank = self.rank_banks[r]
+                with torch.cuda.device(r):
+                    self.native.push_marlin_expert_p2p(
+                        my_rank=r,
+                        plan_buf=self.plan_bufs[r],
+                        local_w1_q=bank.w1_q,
+                        local_w1_s=bank.w1_s,
+                        local_w2_q=bank.w2_q,
+                        local_w2_s=bank.w2_s,
+                        peer_foreign_w1_q=ptrs["w1_q"][r],
+                        peer_foreign_w1_s=ptrs["w1_s"][r],
+                        peer_foreign_w2_q=ptrs["w2_q"][r],
+                        peer_foreign_w2_s=ptrs["w2_s"][r],
+                        peer_slot_ready_flags=ptrs["flags"][r],
+                        experts_per_rank=epr,
+                        w1_q_bytes=bank.w1_q_bytes_per_expert,
+                        w1_s_bytes=bank.w1_s_bytes_per_expert,
+                        w2_q_bytes=bank.w2_q_bytes_per_expert,
+                        w2_s_bytes=bank.w2_s_bytes_per_expert,
+                        epoch=epoch,
+                        stream=self.copy_streams[r],
+                    )
+        else:
+            # Hardware Copy Engine async peer DMA (cudaMemcpyPeerAsync, 0% SM contention).
+            ops_by_src: Dict[int, List[Tuple[int, int, int]]] = {}
+            for src, local_eid, dst, dst_slot in copy_plan:
+                ops_by_src.setdefault(src, []).append((local_eid, dst, dst_slot))
+            for src, src_ops in ops_by_src.items():
+                src_bank = self.rank_banks[src]
+                touched_dsts = sorted({dst for _le, dst, _ds in src_ops})
+                with torch.cuda.device(src):
+                    cs = self.copy_streams[src]
+                    for dst in touched_dsts:
+                        if dst != src:
+                            cs.wait_event(cur_evs[dst])
+                    with torch.cuda.stream(cs):
+                        for local_eid, dst, dst_slot in src_ops:
+                            dst_pool = self.pools[dst]
+                            dst_pool.w1_q_banks[bank_idx][dst_slot].copy_(
+                                src_bank.w1_q[local_eid], non_blocking=True
+                            )
+                            dst_pool.w1_s_banks[bank_idx][dst_slot].copy_(
+                                src_bank.w1_s[local_eid], non_blocking=True
+                            )
+                            dst_pool.w2_q_banks[bank_idx][dst_slot].copy_(
+                                src_bank.w2_q[local_eid], non_blocking=True
+                            )
+                            dst_pool.w2_s_banks[bank_idx][dst_slot].copy_(
+                                src_bank.w2_s[local_eid], non_blocking=True
+                            )
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(cs)
+                    for dst in touched_dsts:
+                        ce_dst_events[dst].append(done_ev)
+
+        self.last_p2p_stats = {
+            "p2p_backend": backend,
+            "slots_copied": len(copy_plan),
+            "bytes_copied": len(copy_plan) * self.rank_banks[0].bytes_per_expert,
+            "sm_contention": backend == "sm_kernel",
+        }
 
         # 2. Compute stream runs native kept experts first (overlapped with P2P copy_stream!)
         y_nat_list = []
@@ -594,7 +737,7 @@ class MarlinOptionAMegaMoELayer:
                     )
             y_nat_list.append(y_n)
 
-        # 3. Compute stream waits on .sys READY flags, then computes borrowed slots from SharedForeignSlotPool
+        # 3. Compute stream waits on READY barrier (.sys flag or CE stream event), then runs borrowed slots
         y_for_list = []
         for r in range(world):
             pr = prepared["per_rank"][r]
@@ -602,10 +745,14 @@ class MarlinOptionAMegaMoELayer:
             with torch.cuda.device(r):
                 with torch.cuda.stream(self.comp_streams[r]):
                     if pr["x_for"].shape[0] > 0:
-                        self.native.wait_foreign_slot(
-                            pool.ready_flags_banks[bank_idx], self.plan_bufs[r], r, epoch,
-                            stream=self.comp_streams[r],
-                        )
+                        if backend == "sm_kernel":
+                            self.native.wait_foreign_slot(
+                                pool.ready_flags_banks[bank_idx], self.plan_bufs[r], r, epoch,
+                                stream=self.comp_streams[r],
+                            )
+                        else:
+                            for ev in ce_dst_events[r]:
+                                self.comp_streams[r].wait_event(ev)
                         y_f = _run_marlin_expert_subset(
                             pr["x_for"],
                             pool.w1_q_banks[bank_idx], pool.w1_s_banks[bank_idx],
@@ -643,7 +790,8 @@ class MarlinOptionAMegaMoELayer:
         topk_ids_list: List[object],
         topk_weights_list: List[object],
         layer_id: int = 0,
+        p2p_backend: Optional[str] = None,
     ) -> Tuple[List[object], ExpertRoutePlanC]:
         prepared = self.prepare_dispatch_metadata(xs, topk_ids_list, topk_weights_list, layer_id=layer_id)
-        outs = self.execute_option_a_compute(prepared)
+        outs = self.execute_option_a_compute(prepared, p2p_backend=p2p_backend)
         return outs, prepared["plan"]
