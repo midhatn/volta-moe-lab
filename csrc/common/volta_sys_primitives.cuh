@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <cuda_fp16.h>
@@ -106,15 +107,72 @@ __device__ __forceinline__ uint32_t volta_atomic_add_sys_u32(uint32_t* ptr, uint
   return atomicAdd_system(reinterpret_cast<unsigned int*>(ptr), static_cast<unsigned int>(val));
 }
 
+// Poll interval (iterations) for %globaltimer deadline and optional host-mapped abort flag.
+// Must be a power of two so the inner spin loop uses a single bitmask instruction.
+#ifndef VML_SPIN_POLL_STRIDE
+#define VML_SPIN_POLL_STRIDE 1024ULL
+#endif
+#if (VML_SPIN_POLL_STRIDE == 0ULL) || ((VML_SPIN_POLL_STRIDE & (VML_SPIN_POLL_STRIDE - 1ULL)) != 0ULL)
+#error "VML_SPIN_POLL_STRIDE must be a positive power of two"
+#endif
+
+// Default wall-clock spin-wait deadline in approximate microseconds (1024 ns %globaltimer ticks).
+// ~10.24 s bounds stuck PCIe/BAR1 P2P spins without affecting normal multi-millisecond transfers.
+// Pass timeout_us == 0ULL explicitly to disable the wall-clock deadline.
+#ifndef VML_DEFAULT_SPIN_TIMEOUT_US
+#define VML_DEFAULT_SPIN_TIMEOUT_US 10000000ULL
+#endif
+
+// Inline %globaltimer >> 10 approximate microsecond counter (1 tick = 1024 ns, no u64 division).
+// Algorithmic pattern for bounded %globaltimer + host-mapped abort polling adapted from
+// Ruleryak/seventy (Apache-2.0).
+__device__ __forceinline__ uint64_t volta_globaltimer_us() {
+  uint64_t ns = 0ULL;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+#endif
+  return ns >> 10;
+}
+
+// Wrap-safe elapsed-time check against a volta_globaltimer_us() start timestamp.
+__device__ __forceinline__ bool volta_spin_deadline_expired_us(
+    uint64_t start_us,
+    uint64_t timeout_us) {
+  return (timeout_us > 0ULL) && ((volta_globaltimer_us() - start_us) >= timeout_us);
+}
+
+// Bounded P2P spin-wait with %globaltimer >> 10 wall-clock microsecond deadline and optional
+// host-mapped volatile abort flag polled once every VML_SPIN_POLL_STRIDE (1024) iterations.
+// Default arguments preserve ABI/source compatibility for all existing 3-argument callers.
+// All callers preserve uniform __syncthreads() exits and per-TU timeout accounting (-rdc=false).
 __device__ __forceinline__ bool volta_spin_wait_ge_u32(
     const uint32_t* ptr,
     uint32_t target,
-    uint64_t max_iters) {
-  for (uint64_t it = 0; it < max_iters; ++it) {
-    if (volta_ld_acquire_sys_u32(ptr) >= target) {
+    uint64_t max_iters,
+    uint64_t timeout_us = VML_DEFAULT_SPIN_TIMEOUT_US,
+    const volatile uint32_t* abort_flag = nullptr) {
+  // Fast path: flag already satisfied on entry (skip %globaltimer and abort_flag reads).
+  if (volta_ld_acquire_sys_u32(ptr) >= target) {
+    return true;
+  }
+  if (max_iters == 0ULL) {
+    return false;
+  }
+  const uint64_t start_us = (timeout_us > 0ULL) ? volta_globaltimer_us() : 0ULL;
+  for (uint64_t it = 0ULL; it < max_iters; ++it) {
+    if (it > 0ULL && volta_ld_acquire_sys_u32(ptr) >= target) {
       return true;
     }
-#if __CUDA_ARCH__ >= 700
+    if ((it & (VML_SPIN_POLL_STRIDE - 1ULL)) == 0ULL) {
+      if (abort_flag != nullptr &&
+          volta_ld_acquire_sys_u32(const_cast<const uint32_t*>(abort_flag)) != 0u) {
+        return volta_ld_acquire_sys_u32(ptr) >= target;
+      }
+      if (it > 0ULL && volta_spin_deadline_expired_us(start_us, timeout_us)) {
+        return volta_ld_acquire_sys_u32(ptr) >= target;
+      }
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     __nanosleep(64);
 #endif
   }
