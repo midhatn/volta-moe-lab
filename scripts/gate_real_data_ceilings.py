@@ -1571,7 +1571,9 @@ def _cmd_cold_crossover(args: argparse.Namespace) -> int:
         "logical_cpus": logical,
     }
 
-    # 1. Host DDR4 AVX2 W4A16 SwiGLU sweep (e.g. 36C vs 72T SMT cliff)
+    # 1. Host DDR4 AVX2 W4A16 SwiGLU sweep (e.g. 36C vs 72T SMT cliff).
+    # Cycling across `num_cpu_experts` distinct copies (e.g. 16 x 17.4 MiB = 278 MiB)
+    # defeats large server L3 caches (e.g. 90 MiB LLC on dual Xeon) to measure true DDR4 BW.
     if np is not None:
         rng = np.random.default_rng(7)
         w1 = (rng.standard_normal((2 * inter, h)) * 0.03).astype(np.float32)
@@ -1579,17 +1581,26 @@ def _cmd_cold_crossover(args: argparse.Namespace) -> int:
         w1q, w1s = pack_rowmajor_u4b8(w1, group_size=gs)
         w2q, w2s = pack_rowmajor_u4b8(w2, group_size=gs)
         exp_bytes = int(w1q.nbytes + w1s.nbytes + w2q.nbytes + w2s.nbytes)
+        n_cpu_exp = max(1, int(args.num_cpu_experts))
+        cpu_pool = [(w1q, w1s, w2q, w2s)]
+        for _ in range(n_cpu_exp - 1):
+            cpu_pool.append((w1q.copy(), w1s.copy(), w2q.copy(), w2s.copy()))
+        report["cpu_pool_experts"] = n_cpu_exp
+        report["cpu_pool_total_mib"] = round((n_cpu_exp * exp_bytes) / (1024 ** 2), 2)
         cpu_sweep: Dict[str, List[Dict[str, float]]] = {}
         for nt in threads_list:
             t_rows = []
             for t in t_list:
                 x = (rng.standard_normal((t, h)) * 0.2).astype(np.float16)
-                for _ in range(args.warmup):
-                    backend.swiglu_mlp(x, w1q, w1s, w2q, w2s, h, inter, group_size=gs, num_threads=nt)
+                for wi in range(args.warmup):
+                    ew1q, ew1s, ew2q, ew2s = cpu_pool[wi % n_cpu_exp]
+                    backend.swiglu_mlp(x, ew1q, ew1s, ew2q, ew2s, h, inter, group_size=gs, num_threads=nt)
+                steps = max(args.iters, n_cpu_exp)
                 t0 = time.perf_counter()
-                for _ in range(args.iters):
-                    backend.swiglu_mlp(x, w1q, w1s, w2q, w2s, h, inter, group_size=gs, num_threads=nt)
-                ms = (time.perf_counter() - t0) / args.iters * 1e3
+                for si in range(steps):
+                    ew1q, ew1s, ew2q, ew2s = cpu_pool[si % n_cpu_exp]
+                    backend.swiglu_mlp(x, ew1q, ew1s, ew2q, ew2s, h, inter, group_size=gs, num_threads=nt)
+                ms = (time.perf_counter() - t0) / steps * 1e3
                 bw = (exp_bytes / (ms * 1e-3)) / 1e9
                 t_rows.append({"T": t, "ms": round(ms, 4), "eff_gbps": round(bw, 2)})
             cpu_sweep[f"{nt}T"] = t_rows
@@ -1931,6 +1942,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cc.add_argument("--threads-list", default=None, help="Comma-separated thread counts (default: phys,logical).")
     p_cc.add_argument("--avx2-lib", default=None)
     p_cc.add_argument("--num-experts-h2d", type=int, default=8)
+    p_cc.add_argument(
+        "--num-cpu-experts",
+        type=int,
+        default=1,
+        help="Distinct expert buffers cycled during AVX2 sweep (use >=16 on dual-Xeon to exceed L3 LLC).",
+    )
     p_cc.add_argument("--warmup", type=int, default=2)
     p_cc.add_argument("--iters", type=int, default=8)
     p_cc.add_argument("--cpu-only", action="store_true")

@@ -60,10 +60,11 @@ def _import_vllm_marlin():
     from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_make_workspace_new,
+        marlin_permute_scales,
     )
     from vllm.model_executor.layers.quantization.utils.marlin_utils_test import marlin_quantize
     from vllm.scalar_type import scalar_types
-    return fused_marlin_moe, marlin_make_workspace_new, marlin_quantize, scalar_types
+    return fused_marlin_moe, marlin_make_workspace_new, marlin_quantize, marlin_permute_scales, scalar_types
 
 
 @dataclass
@@ -113,26 +114,64 @@ def quantize_experts_to_marlin_u4b8(
     w2_fp16,
     group_size: int = 128,
 ) -> MarlinExpertBank:
-    """Quantize [E, 2*I, H] and [E, H, I] FP16 SwiGLU experts into 1Cat-vLLM sm_70 Marlin uint4b8 layout."""
+    """Quantize [E, 2*I, H] and [E, H, I] FP16 SwiGLU experts into 1Cat-vLLM sm_70 Marlin uint4b8 layout.
+
+    Uses `ops.gptq_marlin_repack` + `marlin_permute_scales` (matching the native `sm_70`
+    `fused_marlin_moe` layout; `marlin_utils_test.marlin_quantize` applies the `sm_80+`
+    Python permutation which diverges on Volta `sm_70`).
+    """
     import torch
 
-    _, _, marlin_quantize, scalar_types = _import_vllm_marlin()
+    _, _, marlin_quantize, marlin_permute_scales, scalar_types = _import_vllm_marlin()
     num_exp, two_i, hidden = w1_fp16.shape
     intermediate = two_i // 2
     assert w2_fp16.shape == (num_exp, hidden, intermediate)
 
+    use_repack = False
+    try:
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            gptq_pack,
+            gptq_quantize_weights,
+        )
+        use_repack = hasattr(ops, "gptq_marlin_repack")
+    except ImportError:
+        use_repack = False
+
     w1_q_l, w1_s_l, w2_q_l, w2_s_l = [], [], [], []
-    for i in range(num_exp):
-        _, q1, s1, _, _, _ = marlin_quantize(
-            w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
-        )
-        _, q2, s2, _, _, _ = marlin_quantize(
-            w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
-        )
-        w1_q_l.append(q1)
-        w1_s_l.append(s1)
-        w2_q_l.append(q2)
-        w2_s_l.append(s2)
+    if use_repack:
+        empty_perm = torch.empty(0, dtype=torch.int32, device=w1_fp16.device)
+        for i in range(num_exp):
+            _, q1_raw, s1_raw, _, _ = gptq_quantize_weights(
+                w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            p1 = gptq_pack(q1_raw, 4, hidden, two_i)
+            q1 = ops.gptq_marlin_repack(p1, empty_perm, hidden, two_i, 4)
+            s1 = marlin_permute_scales(s1_raw, hidden, two_i, group_size)
+
+            _, q2_raw, s2_raw, _, _ = gptq_quantize_weights(
+                w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            p2 = gptq_pack(q2_raw, 4, intermediate, hidden)
+            q2 = ops.gptq_marlin_repack(p2, empty_perm, intermediate, hidden, 4)
+            s2 = marlin_permute_scales(s2_raw, intermediate, hidden, group_size)
+
+            w1_q_l.append(q1)
+            w1_s_l.append(s1)
+            w2_q_l.append(q2)
+            w2_s_l.append(s2)
+    else:
+        for i in range(num_exp):
+            _, q1, s1, _, _, _ = marlin_quantize(
+                w1_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            _, q2, s2, _, _, _ = marlin_quantize(
+                w2_fp16[i].t().contiguous(), scalar_types.uint4b8, group_size, False,
+            )
+            w1_q_l.append(q1)
+            w1_s_l.append(s1)
+            w2_q_l.append(q2)
+            w2_s_l.append(s2)
 
     return MarlinExpertBank(
         w1_q=torch.stack(w1_q_l).contiguous(),
@@ -260,7 +299,7 @@ def _run_marlin_expert_subset(
 ):
     import torch
 
-    fused_marlin_moe, _, _, scalar_types = _import_vllm_marlin()
+    fused_marlin_moe, _, _, _, scalar_types = _import_vllm_marlin()
     if hidden_states.shape[0] == 0:
         return torch.zeros_like(hidden_states)
     return fused_marlin_moe(
@@ -296,7 +335,7 @@ class MarlinOptionAMegaMoELayer:
         import torch
 
         self.p2p_backend = validate_p2p_backend(p2p_backend)
-        _, marlin_make_workspace_new, _, _ = _import_vllm_marlin()
+        _, marlin_make_workspace_new, _, _, _ = _import_vllm_marlin()
         self.native = native
         self.topo = topo
         self.topo_c = topo.to_c_struct()
