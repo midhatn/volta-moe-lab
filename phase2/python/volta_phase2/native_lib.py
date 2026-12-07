@@ -224,6 +224,30 @@ class VoltaPhase2Native:
         )
         _check_rc(rc, "vml2_patch_expert_ptr_table")
 
+    def patch_expert_ptr_table_device(
+        self,
+        table_ptr: int,
+        mask_ptr: int,
+        num_experts: int,
+        mask_words: int,
+        ops_dev_ptr: int,
+        num_ops: int,
+        stream: object = None,
+    ) -> None:
+        if num_ops <= 0:
+            return
+        rc = self._lib.vml2_patch_expert_ptr_table(
+            ctypes.c_void_p(table_ptr),
+            ctypes.c_void_p(mask_ptr),
+            int(num_experts),
+            int(mask_words),
+            ctypes.c_void_p(ops_dev_ptr),
+            1,
+            int(num_ops),
+            _stream_handle(stream),
+        )
+        _check_rc(rc, "vml2_patch_expert_ptr_table")
+
     def verify_expert_ptr_table(
         self,
         table_ptr: int,

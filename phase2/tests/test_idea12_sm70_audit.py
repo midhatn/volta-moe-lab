@@ -52,6 +52,66 @@ Function : _Z16bad_spilling_kern
     )
 
 
+def test_router_tie_break_reference_cpu() -> None:
+    """Verify exact deterministic lowest-expert-ID tie-breaking matches parallel reduction."""
+    import math
+
+    def _is_better(va: float, ia: int, vb: float, ib: int) -> bool:
+        if ia < 0:
+            return False
+        if ib < 0:
+            return True
+        return (va > vb) or (va == vb and ia < ib)
+
+    def _sim_cta_topk(logits: list[float], top_k: int, block_dim: int = 256):
+        n = len(logits)
+        max_v = max(logits)
+        inv_sum = 1.0 / sum(math.exp(v - max_v) for v in logits)
+        used = [False] * n
+        out_ids, out_w = [], []
+        for _ in range(top_k):
+            t_best = [(-math.inf, -1)] * block_dim
+            for tid in range(block_dim):
+                bv, bi = -math.inf, -1
+                for i in range(tid, n, block_dim):
+                    if not used[i] and _is_better(logits[i], i, bv, bi):
+                        bv, bi = logits[i], i
+                t_best[tid] = (bv, bi)
+            # 2-level warp + block reduction mirroring kernel shfl_down_sync
+            w_best = [(-math.inf, -1)] * (block_dim // 32)
+            for w in range(block_dim // 32):
+                bv, bi = -math.inf, -1
+                for lane in range(32):
+                    ov, oi = t_best[w * 32 + lane]
+                    if _is_better(ov, oi, bv, bi):
+                        bv, bi = ov, oi
+                w_best[w] = (bv, bi)
+            bv, bi = -math.inf, -1
+            for ov, oi in w_best:
+                if _is_better(ov, oi, bv, bi):
+                    bv, bi = ov, oi
+            used[bi] = True
+            out_ids.append(bi)
+            out_w.append(math.exp(bv - max_v) * inv_sum)
+        return out_ids, out_w
+
+    for num_e, top_k, tied in (
+        (384, 6, [5, 17, 42, 261, 273, 298, 380]),
+        (512, 8, [3, 19, 64, 259, 275, 320, 412, 500, 511]),
+    ):
+        logits = [-1.0] * num_e
+        for idx in tied:
+            logits[idx] = 2.5
+        got_ids, got_w = _sim_cta_topk(logits, top_k)
+        assert got_ids == tied[:top_k], f"E={num_e}: expected {tied[:top_k]}, got {got_ids}"
+        assert max(abs(w - got_w[0]) for w in got_w) == 0.0
+
+    # All-equal tie case must deterministically pick [0, 1, ..., top_k - 1]
+    all_eq_ids, _ = _sim_cta_topk([0.0] * 512, 8)
+    assert all_eq_ids == list(range(8))
+    print("PASS CPU Idea 12 (Parallel TopK Deterministic Tie-Break Model, E=384 & E=512): OK")
+
+
 def test_gpu_last_arriver_and_nc_gemv_optional() -> None:
     try:
         import torch
@@ -111,6 +171,60 @@ def test_gpu_last_arriver_and_nc_gemv_optional() -> None:
             assert w_err < 1e-2, f"M={M} step={step} topk weight err {w_err}"
         assert int(barriers_buf.sum().item()) == 0, f"Barrier failed to self-reset for M={M}"
 
+    # 2b. Additional parity for E=512, top_k=8 + unaligned hidden_dim tails (half2 + scalar paths)
+    for cfg_E, cfg_k, cfg_H, cfg_M in (
+        (512, 8, 1024, 4),   # uint4 128-bit vectorized path
+        (384, 6, 514, 3),    # half2 32-bit path on odd rows (stride = 1028 B, 4B-aligned)
+        (384, 6, 1027, 3),   # uint4 + scalar tail (row 0) & pure scalar (odd rows)
+    ):
+        gw_c = torch.randn((cfg_E, cfg_H), dtype=torch.float16, device="cuda:0") * 0.1
+        gb_c = torch.randn((cfg_E,), dtype=torch.float32, device="cuda:0") * 0.05
+        x_c = torch.randn((cfg_M, cfg_H), dtype=torch.float16, device="cuda:0") * 0.2
+        l_ref = F.linear(x_c.float(), gw_c.float(), gb_c)
+        p_ref = torch.softmax(l_ref, dim=-1)
+        tw_ref, ti_ref = torch.topk(p_ref, k=cfg_k, dim=-1)
+        bar_c = torch.zeros((cfg_M,), dtype=torch.uint32, device="cuda:0")
+        ti_gpu, tw_gpu, l_gpu = router.forward(x_c, gw_c, gb_c, top_k=cfg_k, barriers_buf=bar_c)
+        torch.cuda.synchronize()
+        assert (l_gpu - l_ref).abs().max().item() < 5e-2, f"E={cfg_E} H={cfg_H} logit mismatch"
+        assert torch.equal(ti_gpu, ti_ref.to(torch.int32)), f"E={cfg_E} H={cfg_H} topk id mismatch"
+        assert (tw_gpu - tw_ref).abs().max().item() < 1e-2, f"E={cfg_E} H={cfg_H} topk w mismatch"
+        assert int(bar_c.sum().item()) == 0, f"E={cfg_E} H={cfg_H} barrier not reset"
+
+    # 2c. Exact deterministic tie-breaking across warps & 256-thread block strides (lowest ID wins)
+    for cfg_E, cfg_k, tied_ids in (
+        (384, 6, [5, 17, 42, 261, 273, 298, 380]),
+        (512, 8, [3, 19, 64, 259, 275, 320, 412, 500, 511]),
+    ):
+        x_t = torch.ones((2, 256), dtype=torch.float16, device="cuda:0")
+        gw_t = torch.zeros((cfg_E, 256), dtype=torch.float16, device="cuda:0")
+        gb_t = torch.full((cfg_E,), -1.0, dtype=torch.float32, device="cuda:0")
+        for eid in tied_ids:
+            gb_t[eid] = 2.5
+        bar_t = torch.zeros((2,), dtype=torch.uint32, device="cuda:0")
+        exp_ids = torch.tensor([tied_ids[:cfg_k]] * 2, dtype=torch.int32, device="cuda:0")
+        exp_p = torch.softmax(gb_t, dim=-1)[tied_ids[:cfg_k]].unsqueeze(0).expand(2, -1)
+        prev_ids = prev_w = None
+        for _rep in range(5):
+            ti_t, tw_t, _ = router.forward(x_t, gw_t, gb_t, top_k=cfg_k, barriers_buf=bar_t)
+            torch.cuda.synchronize()
+            assert torch.equal(ti_t, exp_ids), f"E={cfg_E} tie-break mismatch: {ti_t} != {exp_ids}"
+            assert (tw_t - exp_p).abs().max().item() < 1e-5
+            if prev_ids is not None:
+                assert torch.equal(ti_t, prev_ids) and torch.equal(tw_t, prev_w)
+            prev_ids, prev_w = ti_t, tw_t
+        assert int(bar_t.sum().item()) == 0
+
+        # Full all-equal tie must select [0, 1, ..., cfg_k - 1]
+        gb_eq = torch.zeros((cfg_E,), dtype=torch.float32, device="cuda:0")
+        ti_eq, tw_eq, _ = router.forward(x_t, gw_t, gb_eq, top_k=cfg_k, barriers_buf=bar_t)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            ti_eq, torch.arange(cfg_k, dtype=torch.int32, device="cuda:0").unsqueeze(0).expand(2, -1)
+        )
+        assert (tw_eq - (1.0 / cfg_E)).abs().max().item() < 1e-5
+        assert int(bar_t.sum().item()) == 0
+
     # 3. Streaming W4A16 NC GEMV Parity + invalid group_size guard check
     in_dim, out_dim, group_size = 512, 256, 128
     q_nibbles = torch.randint(0, 16, (out_dim, in_dim), dtype=torch.int32, device="cuda:0")
@@ -149,4 +263,5 @@ def test_gpu_last_arriver_and_nc_gemv_optional() -> None:
 
 if __name__ == "__main__":
     test_ptxas_and_cuobjdump_parsers_cpu()
+    test_router_tie_break_reference_cpu()
     test_gpu_last_arriver_and_nc_gemv_optional()

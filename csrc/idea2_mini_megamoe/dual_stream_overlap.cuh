@@ -74,7 +74,10 @@ __global__ void volta_wait_foreign_slot_kernel(
   if (threadIdx.x != 0 || blockIdx.x != 0) return;
   const int32_t used = plan->foreign_used[my_rank];
   for (int s = 0; s < used; ++s) {
-    volta_spin_wait_ge_u32(local_slot_ready_flags + s, epoch, 100000000ULL);
+    if (!volta_spin_wait_ge_u32(local_slot_ready_flags + s, epoch, 100000000ULL)) {
+      volta_record_timeout();
+      return;
+    }
   }
 }
 

@@ -319,8 +319,9 @@ class Gkv1Sm70GpuCodec:
 
         if self.native is None or not torch.cuda.is_available():
             raise RuntimeError("GPU GKV1 codec requires CUDA and compiled libvolta_phase2.so.")
-        self._transfer_stream = torch.cuda.Stream(device=self.device, priority=0)
-        self._ws_handle = self.native.gkv1_ws_create(self.max_raw_bytes, self.num_lanes)
+        with torch.cuda.device(self.device):
+            self._transfer_stream = torch.cuda.Stream(device=self.device, priority=0)
+            self._ws_handle = self.native.gkv1_ws_create(self.max_raw_bytes, self.num_lanes)
         # Pre-allocate persistent reusable buffers (zero steady-state cudaMalloc)
         self._d_planes = torch.empty((self.max_raw_bytes,), dtype=torch.uint8, device=self.device)
         max_pkt = self.max_raw_bytes * 2 + 4096
@@ -560,9 +561,10 @@ class Gkv1BatchSm70GpuCodec:
 
         if self.native is None or not torch.cuda.is_available():
             raise RuntimeError("Gkv1BatchSm70GpuCodec requires CUDA and compiled libvolta_phase2.so.")
-        self._ws_handle = self.native.gkv1_batch_ws_create(
-            self.max_pages, self.max_raw_bytes_per_page, self.num_lanes
-        )
+        with torch.cuda.device(self.device):
+            self._ws_handle = self.native.gkv1_batch_ws_create(
+                self.max_pages, self.max_raw_bytes_per_page, self.num_lanes
+            )
         packed_cap = self.max_pages * (self.max_raw_bytes_per_page * 2 + 4096)
         self._d_packed = torch.empty((packed_cap,), dtype=torch.uint8, device=self.device)
         self._d_offs = torch.empty((self.max_pages,), dtype=torch.int32, device=self.device)

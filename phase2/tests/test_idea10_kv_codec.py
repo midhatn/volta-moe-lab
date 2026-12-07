@@ -220,7 +220,75 @@ def test_gkv1_80sm_batched_pcie_optional() -> None:
         zkv.close()
 
 
+def test_gkv1_crc_lut_per_device_contract_cpu() -> None:
+    """Verify per-device CRC32 LUT initialization contract in gkv1_sm70_codec.cu."""
+    codec_cu = Path(__file__).resolve().parents[1] / "csrc" / "idea10_kv_codec" / "gkv1_sm70_codec.cu"
+    src = codec_cu.read_text(encoding="utf-8")
+    assert "static bool g_crc_lut_ready = false;" not in src, (
+        "Process-global bool g_crc_lut_ready breaks multi-GPU same-process CRC32 LUT init"
+    )
+    assert "std::atomic<bool> g_crc_lut_ready[" in src
+    assert "cudaGetDevice(&dev)" in src
+    assert "std::lock_guard<std::mutex>" in src
+    print("PASS CPU Idea 10 (Per-Device CRC32 LUT Contract): OK")
+
+
+def test_gkv1_multigpu_crc_lut_optional() -> None:
+    """Verify same-process GPU 0 + GPU >= 1 both populate __constant__ CRC32 & GF(2) LUTs."""
+    try:
+        import torch
+    except ImportError:
+        print("SKIP Multi-GPU Idea 10: torch not installed")
+        return
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        print("SKIP Multi-GPU Idea 10: requires >= 2 CUDA devices")
+        return
+    native = VoltaPhase2Native.try_load()
+    if native is None:
+        print("SKIP Multi-GPU Idea 10: libvolta_phase2.so not built yet")
+        return
+
+    payload = bytes((i * 31 + 7) & 0xFF for i in range(4099))
+    expected_crc = ieee_crc32(payload)
+    B, R, C = 4, 32, 128
+    base = (torch.arange(C, dtype=torch.int32) % 64) * 13 + 0x3C00
+    g = torch.Generator(device="cpu").manual_seed(20261207)
+    noise = torch.randint(-6, 7, (B, R, C), generator=g, dtype=torch.int32)
+    kv_cpu = ((base.view(1, 1, C) + noise) & 0xFFFF).to(torch.uint16)
+    expected_page_crcs = [ieee_crc32(kv_cpu[p].numpy().tobytes()) for p in range(B)]
+
+    for dev_idx in range(min(torch.cuda.device_count(), 2)):
+        dev = f"cuda:{dev_idx}"
+        gkv = Gkv1Sm70GpuCodec(num_pivots=64, max_raw_bytes=64 * 1024, device=dev, native=native)
+        batch_codec = Gkv1BatchSm70GpuCodec(
+            max_pages=B, max_raw_bytes_per_page=R * C * 2, num_pivots=64, num_lanes=128,
+            device=dev, native=native,
+        )
+        try:
+            d_raw = torch.frombuffer(bytearray(payload), dtype=torch.uint8).to(dev)
+            pkt, gpu_crc_in = gkv.encode_bytes_gpu(d_raw)
+            assert gpu_crc_in == expected_crc, f"{dev}: encode CRC {gpu_crc_in:#x} != {expected_crc:#x}"
+            d_dec, gpu_crc_out = gkv.decode_bytes_gpu(pkt, expected_raw_len=len(payload))
+            assert gpu_crc_out == expected_crc, f"{dev}: decode CRC {gpu_crc_out:#x} != {expected_crc:#x}"
+            assert d_dec.cpu().numpy().tobytes() == payload
+
+            kv_dev = kv_cpu.to(dev)
+            chunk = batch_codec.encode_kv_batch_to_pinned_host(kv_dev)
+            got_crcs = [int(chunk.crcs_host[p].item()) for p in range(B)]
+            assert got_crcs == expected_page_crcs, f"{dev}: batched GF(2) CRC mismatch {got_crcs} != {expected_page_crcs}"
+            kv_restored, crc_errs = batch_codec.decode_kv_batch_from_pinned_host(chunk)
+            assert crc_errs == 0, f"{dev}: expected 0 batched CRC errors, got {crc_errs}"
+            assert torch.equal(kv_dev, kv_restored)
+        finally:
+            batch_codec.close()
+            gkv.close()
+
+    print("PASS Multi-GPU Idea 10 (Same-process cuda:0 + cuda:1 CRC32 & GF(2) LUT init): OK")
+
+
 if __name__ == "__main__":
     test_zkv1_and_gkv1_bit_exact_roundtrip_cpu()
+    test_gkv1_crc_lut_per_device_contract_cpu()
     test_gkv1_gpu_bidirectional_cross_codec_optional()
     test_gkv1_80sm_batched_pcie_optional()
+    test_gkv1_multigpu_crc_lut_optional()

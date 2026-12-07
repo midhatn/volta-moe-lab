@@ -29,11 +29,13 @@ __global__ void vml2_patch_expert_ptr_table_dev_kernel(
     int32_t mask_words,
     const Sm70PtrPatchOp* __restrict__ ops,
     int32_t num_ops) {
-  int tid = threadIdx.x;
-  if (tid < num_ops) {
-    const Sm70PtrPatchOp op = ops[tid];
-    if (op.expert_id >= 0 && op.expert_id < num_experts) {
-      Sm70ExpertPtrEntry entry;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t count = (num_ops > 0) ? static_cast<uint32_t>(num_ops) : 0U;
+  for (uint32_t i = tid; i < count; i += blockDim.x) {
+    const Sm70PtrPatchOp& op = ops[i];
+    const int32_t e = op.expert_id;
+    if (e >= 0 && e < num_experts) {
+      Sm70ExpertPtrEntry& entry = table[e];
       entry.w1_ptr = op.w1_ptr;
       entry.w1_scale_ptr = op.w1_scale_ptr;
       entry.w2_ptr = op.w2_ptr;
@@ -43,13 +45,12 @@ __global__ void vml2_patch_expert_ptr_table_dev_kernel(
       entry.is_hbm = op.new_is_hbm;
       entry.slot_id = op.slot_id;
       entry.generation = op.generation;
-      table[op.expert_id] = entry;
     }
   }
   __syncthreads();
 
-  if (tid == 0) {
-    for (int i = 0; i < num_ops; ++i) {
+  if (tid == 0U) {
+    for (uint32_t i = 0U; i < count; ++i) {
       const int e = ops[i].expert_id;
       if (e < 0 || e >= num_experts) continue;
       const int word = e >> 6;

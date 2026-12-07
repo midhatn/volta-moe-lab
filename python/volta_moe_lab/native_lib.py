@@ -81,6 +81,12 @@ class VoltaMoeNative:
         self._lib.vml_get_abi_version.argtypes = []
         self._lib.vml_get_abi_version.restype = c.c_int32
 
+        self._lib.vml_get_timeout_count.argtypes = [c.POINTER(c.c_uint32)]
+        self._lib.vml_get_timeout_count.restype = c.c_int32
+
+        self._lib.vml_reset_timeout_count.argtypes = []
+        self._lib.vml_reset_timeout_count.restype = c.c_int32
+
         self._lib.vml_w4a16_grouped_gemm_fp16.argtypes = [
             c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p,
             c.c_void_p, c.c_void_p, c.c_void_p,
@@ -178,6 +184,16 @@ class VoltaMoeNative:
     @property
     def abi_version(self) -> int:
         return int(self._lib.vml_get_abi_version())
+
+    def get_timeout_count(self) -> int:
+        cnt = ctypes.c_uint32(0)
+        rc = self._lib.vml_get_timeout_count(ctypes.byref(cnt))
+        _check_cuda_rc(rc, "vml_get_timeout_count")
+        return int(cnt.value)
+
+    def reset_timeout_count(self) -> None:
+        rc = self._lib.vml_reset_timeout_count()
+        _check_cuda_rc(rc, "vml_reset_timeout_count")
 
     def w4a16_grouped_gemm_fp16(
         self, A, W_q, scales, zeros, C,

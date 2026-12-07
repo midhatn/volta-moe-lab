@@ -86,6 +86,7 @@ __global__ void volta_relay_broadcast_stage2_kernel(
   const size_t wq_elems = wq_bytes_per_expert / sizeof(uint32_t);
   const size_t sc_elems = sc_bytes_per_expert / sizeof(half);
 
+  __shared__ int32_t s_slot_ready;
   for (int p_idx = static_cast<int>(blockIdx.x); p_idx < total_pairs; p_idx += static_cast<int>(gridDim.x)) {
     const int dst_rank = p_idx / num_slots;
     const int dst_slot = p_idx - dst_rank * num_slots;
@@ -105,9 +106,14 @@ __global__ void volta_relay_broadcast_stage2_kernel(
     if (my_src_slot < 0) continue;
 
     if (threadIdx.x == 0) {
-      volta_spin_wait_ge_u32(local_slot_ready_flags + my_src_slot, epoch, 100000000ULL);
+      const bool ok = volta_spin_wait_ge_u32(local_slot_ready_flags + my_src_slot, epoch, 100000000ULL);
+      if (!ok) {
+        volta_record_timeout();
+      }
+      s_slot_ready = ok ? 1 : 0;
     }
     __syncthreads();
+    if (!s_slot_ready) return;
 
     volta_p2p_copy_bytes_block(
         peer_foreign_wq[dst_rank] + static_cast<size_t>(dst_slot) * wq_elems,

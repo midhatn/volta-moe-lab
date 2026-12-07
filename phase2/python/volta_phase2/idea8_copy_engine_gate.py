@@ -71,6 +71,11 @@ class CopyEngineGate:
         with self._cond:
             return self._should_yield_locked()
 
+    def has_peer_activity(self) -> bool:
+        """True when any peer-copy graph holds or is waiting on the Copy Engine gate."""
+        with self._cond:
+            return self._peer_active > 0 or self._peer_waiting > 0
+
     def _maybe_arm_offload_wave_locked(self) -> bool:
         if (
             self._peer_active == 0

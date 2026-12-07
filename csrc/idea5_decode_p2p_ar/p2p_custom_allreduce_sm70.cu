@@ -34,6 +34,10 @@ __global__ void volta_p2p_allreduce_1shot_fp16_kernel(
     my_symm[num_elems - 1] = local_in[num_elems - 1];
   }
 
+  __shared__ unsigned int s_timed_out;
+  if (threadIdx.x == 0) {
+    s_timed_out = 0u;
+  }
   // Global grid barrier via .sys atomic counter: last arriving block resets counter to 0 and signals peers.
   __syncthreads();
   __threadfence();
@@ -50,9 +54,17 @@ __global__ void volta_p2p_allreduce_1shot_fp16_kernel(
 
   // Wait until all peers have published epoch into local_barrier_flags[0..world_size-1]
   if (threadIdx.x < static_cast<unsigned int>(world_size)) {
-    volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch, 100000000ULL);
+    if (!volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch, 100000000ULL)) {
+      atomicOr(&s_timed_out, 1u);
+    }
   }
   __syncthreads();
+  if (s_timed_out != 0u) {
+    if (threadIdx.x == 0) {
+      volta_record_timeout();
+    }
+    return;
+  }
 
   // Stage 2: reduce in FP32 across all peers
   half2* out2 = reinterpret_cast<half2*>(local_out);
@@ -92,6 +104,12 @@ __global__ void volta_p2p_allreduce_2shot_fp16_kernel(
   const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
+  __shared__ unsigned int s_timed_out_1;
+  __shared__ unsigned int s_timed_out_2;
+  if (threadIdx.x == 0) {
+    s_timed_out_1 = 0u;
+    s_timed_out_2 = 0u;
+  }
   // Upload input to my symmetric slot
   half* my_symm = symm_buffers[my_rank];
   for (size_t i = tid; i < num_elems; i += stride) {
@@ -110,9 +128,17 @@ __global__ void volta_p2p_allreduce_2shot_fp16_kernel(
     }
   }
   if (threadIdx.x < static_cast<unsigned int>(world_size)) {
-    volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch_base, 100000000ULL);
+    if (!volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch_base, 100000000ULL)) {
+      atomicOr(&s_timed_out_1, 1u);
+    }
   }
   __syncthreads();
+  if (s_timed_out_1 != 0u) {
+    if (threadIdx.x == 0) {
+      volta_record_timeout();
+    }
+    return;
+  }
 
   // Shot 1: Reduce-scatter slice owned by my_rank into my_symm[num_elems + i]
   const size_t chunk = (num_elems + world_size - 1) / world_size;
@@ -140,9 +166,17 @@ __global__ void volta_p2p_allreduce_2shot_fp16_kernel(
     }
   }
   if (threadIdx.x < static_cast<unsigned int>(world_size)) {
-    volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch_base + 1u, 100000000ULL);
+    if (!volta_spin_wait_ge_u32(local_barrier_flags + threadIdx.x, epoch_base + 1u, 100000000ULL)) {
+      atomicOr(&s_timed_out_2, 1u);
+    }
   }
   __syncthreads();
+  if (s_timed_out_2 != 0u) {
+    if (threadIdx.x == 0) {
+      volta_record_timeout();
+    }
+    return;
+  }
 
   // Shot 2: All-gather reduced slices from peers' second half into local_out
   for (int p = 0; p < world_size; ++p) {
@@ -154,6 +188,14 @@ __global__ void volta_p2p_allreduce_2shot_fp16_kernel(
       local_out[i] = peer_red[i];
     }
   }
+}
+
+cudaError_t p2p_allreduce_get_timeout_count(uint32_t* out) {
+  return volta_tu_get_timeout_count(out);
+}
+
+cudaError_t p2p_allreduce_reset_timeout_count() {
+  return volta_tu_reset_timeout_count();
 }
 
 }  // namespace vml

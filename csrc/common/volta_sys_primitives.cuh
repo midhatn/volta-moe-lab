@@ -59,6 +59,29 @@ typedef struct alignas(16) {
 
 #if defined(__CUDACC__)
 
+// Per-translation-unit device timeout counter (whole-program nvcc build without -rdc=true).
+// libvolta_moe.so exports vml_get_timeout_count() / vml_reset_timeout_count() to aggregate
+// and clear counters across all linked .cu translation units on the active CUDA device.
+static __device__ unsigned int g_vml_tu_timeout_count = 0u;
+
+__device__ __forceinline__ void volta_record_timeout() {
+  atomicAdd(&g_vml_tu_timeout_count, 1u);
+}
+
+static inline cudaError_t volta_tu_get_timeout_count(uint32_t* out) {
+  unsigned int val = 0u;
+  cudaError_t err = cudaMemcpyFromSymbol(&val, g_vml_tu_timeout_count, sizeof(unsigned int));
+  if (err == cudaSuccess && out != nullptr) {
+    *out = static_cast<uint32_t>(val);
+  }
+  return err;
+}
+
+static inline cudaError_t volta_tu_reset_timeout_count() {
+  unsigned int zero = 0u;
+  return cudaMemcpyToSymbol(g_vml_tu_timeout_count, &zero, sizeof(unsigned int));
+}
+
 __device__ __forceinline__ void volta_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
 #if __CUDA_ARCH__ >= 700
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
