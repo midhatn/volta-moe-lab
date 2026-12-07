@@ -43,6 +43,11 @@ from .marlin_megamoe import (
     quantize_experts_to_marlin_u4b8,
 )
 from .native_lib import VoltaMoeNative
+from .pinned_alloc import (
+    PinnedAllocationInfo,
+    allocate_exact_pinned_tensor,
+    concat_exact_pinned,
+)
 
 SLAB_ALIGNMENT_BYTES = 256
 VALID_COLD_MODES: Tuple[str, ...] = (
@@ -317,16 +322,31 @@ class ContiguousColdExpertSlabPool:
         *,
         device: str = "cpu",
         pin_memory: bool = False,
+        exact_pin: bool = True,
     ) -> None:
         import torch
 
         self.num_experts = int(num_experts)
         self.layout = layout
         self.device = torch.device(device)
-        kwargs: Dict[str, Any] = {"dtype": torch.uint8, "device": self.device}
+        self.exact_pin = bool(exact_pin)
+        self.pin_info: Optional[PinnedAllocationInfo] = None
         if pin_memory and self.device.type == "cpu":
-            kwargs["pin_memory"] = True
-        self.slabs = torch.empty((self.num_experts, layout.slab_bytes), **kwargs)
+            self.slabs, self.pin_info = allocate_exact_pinned_tensor(
+                (self.num_experts, layout.slab_bytes),
+                dtype=torch.uint8,
+                alignment=layout.alignment,
+                exact_pin=self.exact_pin,
+                fallback_to_torch_pin=True,
+                allow_pageable_fallback=self.exact_pin,
+                return_info=True,
+            )
+        else:
+            self.slabs = torch.empty(
+                (self.num_experts, layout.slab_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            )
         self.copy_calls = 0
 
     @property
@@ -648,6 +668,7 @@ class HybridV100OffloadEngine:
         cpu_crossover_tokens: int = 16,
         use_contiguous_slab: bool = True,
         slab_alignment: int = SLAB_ALIGNMENT_BYTES,
+        exact_pin: bool = True,
         avx2_backend: Optional[Avx2ColdExpertBackend] = None,
         num_cold_gpus: Optional[int] = None,
         build_tp2_cold_slabs: Optional[bool] = None,
@@ -664,6 +685,7 @@ class HybridV100OffloadEngine:
         self.cpu_crossover_tokens = int(cpu_crossover_tokens)
         self.use_contiguous_slab = bool(use_contiguous_slab)
         self.slab_alignment = int(slab_alignment)
+        self.exact_pin = bool(exact_pin)
         self.allow_avx2_reference_in_auto = bool(allow_avx2_reference_in_auto)
         self.avx2_backend = avx2_backend if avx2_backend is not None else Avx2ColdExpertBackend.try_load()
 
@@ -730,12 +752,20 @@ class HybridV100OffloadEngine:
         self.cold_host_slab_pool: Optional[ContiguousColdExpertSlabPool] = None
         if self.use_contiguous_slab:
             self.cold_host_slab_pool = ContiguousColdExpertSlabPool(
-                num_cold_experts, self.cold_slab_layout, device="cpu", pin_memory=True
+                num_cold_experts,
+                self.cold_slab_layout,
+                device="cpu",
+                pin_memory=True,
+                exact_pin=self.exact_pin,
             )
         self.cold_tp_host_slab_pools: Optional[List[ContiguousColdExpertSlabPool]] = (
             [
                 ContiguousColdExpertSlabPool(
-                    num_cold_experts, self.cold_tp_slab_layout, device="cpu", pin_memory=True
+                    num_cold_experts,
+                    self.cold_tp_slab_layout,
+                    device="cpu",
+                    pin_memory=True,
+                    exact_pin=self.exact_pin,
                 )
                 for _ in range(2)
             ]
@@ -796,7 +826,13 @@ class HybridV100OffloadEngine:
             del w1_c, w2_c, cb
         torch.cuda.empty_cache()
 
+        self.cold_host_pin_info: Dict[str, Any] = {}
+        if self.cold_tp_host_slab_pools is not None:
+            self.cold_host_pin_info["cold_tp_slabs"] = [
+                p.pin_info for p in self.cold_tp_host_slab_pools
+            ]
         if self.cold_host_slab_pool is not None:
+            self.cold_host_pin_info["cold_slab"] = self.cold_host_slab_pool.pin_info
             # Zero-copy strided views backed by the single pinned host slab (no duplicate RAM).
             (
                 self.cold_host_w1_q,
@@ -804,6 +840,25 @@ class HybridV100OffloadEngine:
                 self.cold_host_w2_q,
                 self.cold_host_w2_s,
             ) = self.cold_host_slab_pool.as_stacked_strided_views()
+        elif self.exact_pin:
+            self.cold_host_w1_q, info_1q = concat_exact_pinned(
+                cw1q_l, dim=0, alignment=self.slab_alignment, exact_pin=True, return_info=True
+            )
+            self.cold_host_w1_s, info_1s = concat_exact_pinned(
+                cw1s_l, dim=0, alignment=self.slab_alignment, exact_pin=True, return_info=True
+            )
+            self.cold_host_w2_q, info_2q = concat_exact_pinned(
+                cw2q_l, dim=0, alignment=self.slab_alignment, exact_pin=True, return_info=True
+            )
+            self.cold_host_w2_s, info_2s = concat_exact_pinned(
+                cw2s_l, dim=0, alignment=self.slab_alignment, exact_pin=True, return_info=True
+            )
+            self.cold_host_pin_info["cold_tensors"] = {
+                "w1_q": info_1q,
+                "w1_s": info_1s,
+                "w2_q": info_2q,
+                "w2_s": info_2s,
+            }
         else:
             self.cold_host_w1_q = torch.cat(cw1q_l, dim=0).pin_memory()
             self.cold_host_w1_s = torch.cat(cw1s_l, dim=0).pin_memory()
@@ -1505,6 +1560,8 @@ class HybridV100OffloadEngine:
                         cpu_eid_counts.append((e, cnt))
                     cpu_idx0 = idx_parts[0].contiguous() if len(idx_parts) == 1 else torch.cat(idx_parts, dim=0).contiguous()
                     t_cpu = int(cpu_idx0.numel())
+                    # Keep tiny transient per-forward activation buffers on PyTorch's cached
+                    # pinned allocator to avoid per-step cudaHostRegister page-lock ioctl overhead.
                     x_cpu_pinned = torch.empty((t_cpu, self.hidden), dtype=x_cold.dtype, pin_memory=True)
                     w_cpu_pinned = torch.empty((t_cpu,), dtype=torch.float32, pin_memory=True)
                     def_s0 = torch.cuda.current_stream(0)
