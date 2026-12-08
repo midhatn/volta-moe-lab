@@ -47,6 +47,16 @@ See [`phase2/README.md`](phase2/README.md) and [`phase2/IDEAS_TABLE.md`](phase2/
 
 ---
 
+## Offload, Memory & Peer-Cache Additions (PRs #3–#5)
+
+| PR | Module(s) | Key Capability & Verified Outcome |
+|---|---|---|
+| **PR #3** | `python/volta_moe_lab/pinned_alloc.py`, `router_fusion.py`, `csrc/common/volta_sys_primitives.cuh`, `tests/test_pinned_and_router_fusion.py` | Exact `256 B`-aligned `cudaHostRegister` pinned slabs (`16.0 → 9.0 GiB`, **`−43.7%` locked host RAM**, `3.87×` faster alloc vs PyTorch pow2 pinning at equal H2D BW); bit-exact `BF16→FP16×2^e` fused `[router; shared_gate]` GEMM (`2.35×–4.33×`); bounded `%globaltimer` + `abort_flag` spin-wait watchdog (`+3.2 ns`, `0` spills across `24` `sm_70` kernels). |
+| **PR #4** | `python/volta_moe_lab/disjoint_peer_cache.py`, `tests/test_disjoint_peer_cache.py` | `DisjointPeerExpertCache` (`peer_holds`, hybrid `replicate_top_k`) using `0%`-SM Copy Engine NVLink-6 DMA (`135.0 GB/s` unidir / `268.6 GB/s` bidir); on real `DeepSeek-V4.1-Flash` routes (`428.5M`): `L20 1.163×`, `L20→L35 1.177×`, `L42` hotspot `h=8` **`2.500×`** (`109.4 → 43.8 ms`, `−74.4%` PCIe). |
+| **PR #5** | `python/volta_moe_lab/disjoint_peer_cache.py`, `tests/test_disjoint_peer_cache.py` | Pure-stdlib loop-aware dynamic compute-buffer split DP (`plan_physical_block_split()` / `evaluate_physical_block_split()`) and `plan_hybrid_expert_offload()` (`30/30` tests across Python 3.11/3.12, `ruff` `0` errors). |
+
+---
+
 ## Repository Layout
 
 ```text
@@ -60,7 +70,7 @@ volta-moe-lab/
 │   ├── 8x_v100_sxm2.yaml       # 8x Tesla V100 Hybrid Cube-Mesh (+ PCIe+nvdriver override) profile
 │   └── detect_stack.py         # Static & runtime stack verifier
 ├── csrc/                       # Native sm_70 CUDA C++ kernels + C-ABI Makefile
-├── python/volta_moe_lab/       # Typed ctypes bindings + Idea 1..6 & Option 1/2 modules
+├── python/volta_moe_lab/       # Typed ctypes bindings, Idea 1..6, Option 1/2, pinned_alloc, router_fusion & disjoint_peer_cache
 ├── scripts/
 │   ├── setup_third_party.sh    # Optional local bridges (bin/vf link & static check)
 │   ├── build_all.sh            # Compiles libvolta_moe.so, volta_silicon_probe, w4a16_wire_bench
