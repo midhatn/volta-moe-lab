@@ -25,15 +25,22 @@ if str(_PY_ROOT) not in sys.path:
 
 from volta_moe_lab.disjoint_peer_cache import (
     DEFAULT_NVLINK6_UNIDIR_GBPS,
+    DEFAULT_OFFLOAD_PROFILE_X8,
+    DEFAULT_OFFLOAD_PROFILE_X16,
     DEFAULT_PCIE_GEN3_X8_GBPS,
     DEFAULT_PCIE_GEN3_X16_GBPS,
     PROFILE_NVLINK6_MEASURED_X8,
     PROFILE_NVLINK6_PCIE_GEN3_X8,
     PROFILE_NVLINK6_PCIE_GEN3_X16,
     DisjointPeerExpertCache,
+    HybridLayerSpec,
     InterconnectProfile,
+    OffloadLatencyProfile,
     PhysicalBlockSpec,
+    _solve_exact_knapsack_per_layer,
     compare_cache_policies,
+    evaluate_physical_block_split,
+    plan_hybrid_expert_offload,
     plan_physical_block_split,
     recommend_replicate_top_k,
 )
@@ -676,17 +683,779 @@ class TestPlanPhysicalBlockSplit(unittest.TestCase):
             PhysicalBlockSpec("x", -1)
 
 
+def _iter_contiguous_partitions(n_blocks: int, num_gpus: int):
+    """Yield all non-decreasing split-end tuples ``(s_1, ..., s_{G-1}, n)``."""
+    if num_gpus == 1:
+        yield (n_blocks,)
+        return
+    def _rec(lo: int, rem_g: int, acc: Tuple[int, ...]):
+        if rem_g == 1:
+            yield acc + (n_blocks,)
+            return
+        for hi in range(lo, n_blocks + 1):
+            yield from _rec(hi, rem_g - 1, acc + (hi,))
+    yield from _rec(0, num_gpus, ())
+
+
+def _build_skewed_looped_24_layers() -> List[HybridLayerSpec]:
+    """24 physical / 48 logical layer looped MoE (~21.29 GiB, loop=6..17 x3):
+    early/core experts 547 MiB, late single-pass tail experts 1,944 MiB,
+    dense/attn base 12 MiB per block (total 21,798 MiB = 21.287 GiB)."""
+    layers: List[HybridLayerSpec] = []
+    for i in range(24):
+        in_loop = 6 <= i <= 17
+        is_tail = i >= 18
+        exp_mib = 1944 if is_tail else 547
+        # Typical top-2 / 8 or top-4 / 32 active fraction (~12.5% active bytes/token).
+        act_mib = 243 if is_tail else 68
+        layers.append(
+            HybridLayerSpec(
+                layer_id=f"blk.{i}",
+                weight_bytes=12 * MIB,
+                expert_bytes=exp_mib * MIB,
+                exec_count=3 if in_loop else 1,
+                hit_mass=1.0,
+                is_loop_core=in_loop,
+                kv_bytes_per_exec=32 * MIB,
+                active_expert_bytes=act_mib * MIB,
+            )
+        )
+    return layers
+
+
+class TestLoopAwarePhysicalBlockSplit(unittest.TestCase):
+    def test_backward_compat_defaults_zero_compute_and_exec_count_one(self) -> None:
+        blocks = [PhysicalBlockSpec(f"b{i}", 512 * MIB, kv_bytes_per_exec=16 * MIB) for i in range(8)]
+        plan = plan_physical_block_split(blocks, [4 * GIB, 4 * GIB], strict=True)
+        self.assertTrue(plan.fits)
+        self.assertEqual(plan.total_compute_bytes, 0)
+        self.assertEqual(plan.per_gpu_compute_bytes, (0, 0))
+        self.assertEqual(plan.physical_splits, 1)
+        self.assertEqual(plan.logical_splits, 1)
+        self.assertEqual(plan.weighted_crossings, 1)
+        self.assertEqual(plan.graph_segments, 2)
+        self.assertEqual(plan.per_gpu_boundary_splits, (1, 1))
+        for a in plan.assignments:
+            self.assertEqual(a.compute_bytes, 0)
+            self.assertEqual(a.total_bytes, a.total_used_bytes)
+            self.assertEqual(a.weight_bytes + a.kv_bytes + a.reserved_bytes, a.total_bytes)
+            self.assertEqual(a.budget_bytes - a.total_bytes, a.headroom_bytes)
+            self.assertEqual(a.logical_segments, 1)
+
+    def test_exec_counts_forms_and_loop_crossing_multiplicity(self) -> None:
+        # 24 physical blocks, loop=6..17 executed 3 times -> 48 logical layers.
+        base_blocks = [PhysicalBlockSpec(f"blk.{i}", 500 * MIB, kv_bytes_per_exec=16 * MIB) for i in range(24)]
+        counts_seq = [1] * 6 + [3] * 12 + [1] * 6
+        counts_map = {f"blk.{i}": 3 for i in range(6, 18)}
+        spec_blocks = [
+            PhysicalBlockSpec(
+                f"blk.{i}", 500 * MIB, kv_bytes_per_exec=16 * MIB, exec_count=counts_seq[i]
+            )
+            for i in range(24)
+        ]
+        unrolled = (
+            [f"blk.{i}" for i in range(6)]
+            + [f"blk.{i}" for i in range(6, 18)] * 3
+            + [f"blk.{i}" for i in range(18, 24)]
+        )
+
+        p_seq = plan_physical_block_split(base_blocks, [16 * GIB, 16 * GIB], exec_counts=counts_seq)
+        p_map = plan_physical_block_split(base_blocks, [16 * GIB, 16 * GIB], exec_counts=counts_map)
+        p_spec = plan_physical_block_split(spec_blocks, [16 * GIB, 16 * GIB])
+        p_unr = plan_physical_block_split(base_blocks, [16 * GIB, 16 * GIB], execution_order=unrolled)
+        p_both = plan_physical_block_split(
+            base_blocks, [16 * GIB, 16 * GIB], execution_order=unrolled, exec_counts=counts_seq
+        )
+        p_uniq = plan_physical_block_split(
+            base_blocks,
+            [16 * GIB, 16 * GIB],
+            execution_order=[f"blk.{i}" for i in range(24)],
+            exec_counts=counts_seq,
+        )
+
+        for p in (p_seq, p_map, p_spec, p_unr, p_both, p_uniq):
+            self.assertEqual(p.logical_layer_count, 48)
+            self.assertEqual(p.unique_block_count, 24)
+            # Symmetric utilization cuts inside the 3-pass loop: 3 forward + 2 loopback = 5!
+            self.assertEqual(p.cross_gpu_transitions, 5)
+            self.assertEqual(p.weighted_crossings, 5)
+            self.assertEqual(p.logical_splits, 5)
+            self.assertEqual(p.physical_splits, 1)
+            self.assertEqual(p.graph_segments, 6)
+            self.assertEqual(sum(p.per_gpu_boundary_splits), 2 * p.weighted_crossings)
+            self.assertEqual(p.assignments[0].block_ids, tuple(f"blk.{i}" for i in range(12)))
+            self.assertEqual(p.assignments[1].block_ids, tuple(f"blk.{i}" for i in range(12, 24)))
+            self.assertEqual(p.assignments[0].logical_segments, 3)
+            self.assertEqual(p.assignments[1].logical_segments, 3)
+
+        # With minimize_crossings=True on 2x 16 GiB, the whole 12.47 GiB model fits on 1 GPU (0 crossings).
+        p_min_1g = plan_physical_block_split(
+            base_blocks, [16 * GIB, 16 * GIB], exec_counts=counts_seq, minimize_crossings=True, strict=True
+        )
+        self.assertEqual(p_min_1g.weighted_crossings, 0)
+
+        # On 2x 12 GiB (cannot fit on 1 GPU), keeping the entire 3-pass loop core unbroken
+        # (blk.0..5 | blk.6..23 or blk.0..17 | blk.18..23) slashes crossings 5 -> 1!
+        p_min_x = plan_physical_block_split(
+            base_blocks, [12 * GIB, 12 * GIB], exec_counts=counts_seq, minimize_crossings=True, strict=True
+        )
+        self.assertEqual(p_min_x.weighted_crossings, 1)
+        self.assertEqual(p_min_x.logical_splits, 1)
+        self.assertEqual(p_min_x.graph_segments, 2)
+        self.assertEqual(p_min_x.per_gpu_boundary_splits, (1, 1))
+        self.assertEqual(len({p_min_x.block_to_gpu[f"blk.{i}"] for i in range(6, 18)}), 1)
+
+    def test_nested_and_non_divisible_exec_counts_preserve_frequencies(self) -> None:
+        # Nested divisible loop: [1, 2, 4, 4, 2, 1] -> total 14 logical executions.
+        blocks = [PhysicalBlockSpec(f"n{i}", 100 * MIB) for i in range(6)]
+        p_nest = plan_physical_block_split(blocks, [1 * GIB, 1 * GIB], exec_counts=[1, 2, 4, 4, 2, 1])
+        self.assertEqual(p_nest.logical_layer_count, 14)
+        self.assertEqual(sum(a.logical_exec_count for a in p_nest.assignments), 14)
+        # Cut at n2|n3 breaks inner 4-pass loop (4 fwd + 2 inner loopback + 1 outer loopback = 7).
+        self.assertEqual(p_nest.weighted_crossings, 7)
+
+        # Non-divisible heterogeneous loop: [1, 2, 3, 1] -> total 7 logical executions.
+        blocks4 = [PhysicalBlockSpec(f"h{i}", 100 * MIB) for i in range(4)]
+        p_het = plan_physical_block_split(blocks4, [1 * GIB, 1 * GIB], exec_counts=[1, 2, 3, 1])
+        self.assertEqual(p_het.logical_layer_count, 7)
+        self.assertEqual(sum(a.logical_exec_count for a in p_het.assignments), 7)
+        # Split h0,h1 | h2,h3 crosses h1->h2 (2x) and h2->h1 (1x) = 3 crossings!
+        self.assertEqual(p_het.weighted_crossings, 3)
+
+    def test_compute_buffer_oom_cliff_avoidance_2x16gib_symmetric_and_asymmetric(self) -> None:
+        # Realistic 20.86 GiB looped MoE (24 physical / 48 logical, loop=6..17 x3):
+        # Naive equal-weight split looks balanced (10.59 / 10.27 GiB) yet cuts inside
+        # blk.6..17 -> 5 incident boundaries -> 549 + 5*920 = 5,149 MiB compute buffer -> OOM!
+        blocks = (
+            [PhysicalBlockSpec(f"blk.{i}", 900 * MIB, kv_bytes_per_exec=16 * MIB) for i in range(6)]
+            + [PhysicalBlockSpec(f"blk.{i}", 680 * MIB, kv_bytes_per_exec=16 * MIB, exec_count=3, is_loop_core=True) for i in range(6, 18)]
+            + [PhysicalBlockSpec(f"blk.{i}", 1300 * MIB, kv_bytes_per_exec=16 * MIB) for i in range(18, 24)]
+        )
+        budgets = [16 * GIB, 16 * GIB]
+        reserved = [450 * MIB, 450 * MIB]
+        base_comp = 549 * MIB
+        split_comp = 920 * MIB
+
+        # Step 1: Naive weight-only split (ignoring dynamic compute buffer).
+        naive_w = plan_physical_block_split(blocks, budgets, reserved_bytes_per_gpu=reserved)
+        self.assertEqual(naive_w.weighted_crossings, 5)
+        # Re-account naive placement under real dynamic compute-buffer budget -> OOM!
+        naive_reacct = evaluate_physical_block_split(
+            blocks,
+            budgets,
+            naive_w.block_to_gpu,
+            reserved_bytes_per_gpu=reserved,
+            base_compute_bytes=base_comp,
+            split_compute_bytes=split_comp,
+        )
+        self.assertFalse(naive_reacct.fits)
+        self.assertEqual(naive_reacct.per_gpu_compute_bytes, (5149 * MIB, 5149 * MIB))
+        self.assertEqual(naive_reacct.overflow_gpus, (0, 1))
+
+        # Step 2: Compute-aware DP picks safe asymmetric cut at blk.0..17 | blk.18..23!
+        aware = plan_physical_block_split(
+            blocks,
+            budgets,
+            reserved_bytes_per_gpu=reserved,
+            base_compute_bytes=base_comp,
+            split_compute_bytes=split_comp,
+            strict=True,
+        )
+        self.assertTrue(aware.fits)
+        self.assertEqual(aware.weighted_crossings, 1)
+        self.assertEqual(aware.logical_splits, 1)
+        self.assertEqual(aware.per_gpu_compute_bytes, (1469 * MIB, 1469 * MIB))
+        self.assertEqual(aware.assignments[0].block_ids[-1], "blk.17")
+        self.assertEqual(aware.assignments[1].block_ids[0], "blk.18")
+        self.assertGreater(min(aware.per_gpu_headroom_bytes), 0)
+
+        # Step 3: Asymmetric GPU pair (12 GiB + 24 GiB) + asymmetric base compute +
+        # per-block loop_compute_factor amplification.
+        amp_blocks = [
+            PhysicalBlockSpec(
+                f"blk.{i}",
+                559 * MIB if i < 18 else 1956 * MIB,
+                kv_bytes_per_exec=16 * MIB,
+                compute_bytes=64 * MIB,
+                exec_count=3 if 6 <= i <= 17 else 1,
+                is_loop_core=(6 <= i <= 17),
+            )
+            for i in range(24)
+        ]
+        asym = plan_physical_block_split(
+            amp_blocks,
+            [12 * GIB, 24 * GIB],
+            reserved_bytes_per_gpu=[512 * MIB, 256 * MIB],
+            base_compute_bytes=[1024 * MIB, 512 * MIB],
+            split_compute_bytes=256 * MIB,
+            loop_compute_factor=3.0,
+            loop_core_compute_bytes=256 * MIB,
+            strict=True,
+        )
+        self.assertTrue(asym.fits)
+        # Re-evaluating the chosen assignment reproduces every metric bit-for-bit.
+        check = evaluate_physical_block_split(
+            amp_blocks,
+            [12 * GIB, 24 * GIB],
+            asym.block_to_gpu,
+            reserved_bytes_per_gpu=[512 * MIB, 256 * MIB],
+            base_compute_bytes=[1024 * MIB, 512 * MIB],
+            split_compute_bytes=256 * MIB,
+            loop_compute_factor=3.0,
+            loop_core_compute_bytes=256 * MIB,
+        )
+        self.assertEqual(asym.per_gpu_total_bytes, check.per_gpu_total_bytes)
+        self.assertEqual(asym.per_gpu_compute_bytes, check.per_gpu_compute_bytes)
+        self.assertEqual(asym.weighted_crossings, check.weighted_crossings)
+
+    def test_exact_dp_matches_brute_force_enumeration_small_instances(self) -> None:
+        # Deliberate 3-GPU bottleneck-tie regression case: GPU 2 dominates max_util (0.85).
+        # On prefix [p0, c0, c1], [p0,c0]=60 | [c1]=50 beats [p0]=40 | [c0,c1]=70 on prefix
+        # max_util (0.60 < 0.70), trapping naive 1-pass DP into cutting the loop (6 crossings).
+        # Exact 2-pass DP picks p0 (40) | c0,c1 (70) | d0 (85) -> same max_util=0.85, 2 crossings!
+        tie_blocks = [
+            PhysicalBlockSpec("p0", 40),
+            PhysicalBlockSpec("c0", 20, exec_count=3),
+            PhysicalBlockSpec("c1", 50, exec_count=3),
+            PhysicalBlockSpec("d0", 85),
+        ]
+        tie_plan = plan_physical_block_split(tie_blocks, [100, 100, 100], strict=True)
+        self.assertAlmostEqual(tie_plan.max_utilization, 0.85, places=12)
+        self.assertEqual(tie_plan.weighted_crossings, 2)
+        self.assertEqual(tie_plan.assignments[1].block_ids, ("c0", "c1"))
+
+        # Randomized brute-force check across G in {2, 3, 4}, N in {4..8}, both objectives.
+        rng = random.Random(20261208)
+        for trial in range(40):
+            num_gpus = rng.choice([2, 3, 4])
+            n_blocks = rng.randint(4, 7 if num_gpus == 4 else 8)
+            loop_lo = rng.randint(0, n_blocks - 2)
+            loop_hi = rng.randint(loop_lo + 1, min(n_blocks, loop_lo + 4))
+            loop_mult = rng.choice([1, 2, 3, 4])
+            blocks = [
+                PhysicalBlockSpec(
+                    f"b{i}",
+                    weight_bytes=rng.randint(10, 80),
+                    kv_bytes_per_exec=rng.randint(0, 15),
+                    activation_bytes=rng.randint(0, 20),
+                    compute_bytes=rng.randint(0, 12),
+                    exec_count=loop_mult if (loop_lo <= i < loop_hi) else 1,
+                )
+                for i in range(n_blocks)
+            ]
+            avg = sum(b.weight_bytes + b.exec_count * b.kv_bytes_per_exec for b in blocks) / num_gpus
+            budgets = [max(40, int(avg * rng.uniform(0.95, 1.8))) for _ in range(num_gpus)]
+            reserved = [rng.randint(0, 20) for _ in range(num_gpus)]
+            base_comp = [rng.randint(0, 15) for _ in range(num_gpus)]
+            split_comp = rng.choice([0, 5, 12, 25])
+            loop_fac = rng.choice([1.0, 1.5, 2.5])
+            loop_core_comp = rng.choice([0, 10])
+            min_cross = bool(trial % 2)
+
+            got = plan_physical_block_split(
+                blocks,
+                budgets,
+                reserved_bytes_per_gpu=reserved,
+                base_compute_bytes=base_comp,
+                split_compute_bytes=split_comp,
+                loop_compute_factor=loop_fac,
+                loop_core_compute_bytes=loop_core_comp,
+                minimize_crossings=min_cross,
+            )
+
+            best_bf_key = None
+            for sp in _iter_contiguous_partitions(n_blocks, num_gpus):
+                mapping = {}
+                lo = 0
+                for g_idx, hi in enumerate(sp):
+                    for k in range(lo, hi):
+                        mapping[f"b{k}"] = g_idx
+                    lo = hi
+                ev = evaluate_physical_block_split(
+                    blocks,
+                    budgets,
+                    mapping,
+                    reserved_bytes_per_gpu=reserved,
+                    base_compute_bytes=base_comp,
+                    split_compute_bytes=split_comp,
+                    loop_compute_factor=loop_fac,
+                    loop_core_compute_bytes=loop_core_comp,
+                )
+                ovf = 0 if ev.fits else 1
+                max_used = max(ev.per_gpu_total_bytes)
+                if min_cross:
+                    key = (ovf, ev.weighted_crossings, round(ev.max_utilization, 12), ev.max_utilization, max_used, sp)
+                else:
+                    key = (ovf, round(ev.max_utilization, 12), ev.max_utilization, ev.weighted_crossings, max_used, sp)
+                if best_bf_key is None or key < best_bf_key:
+                    best_bf_key = key
+
+            got_ovf = 0 if got.fits else 1
+            got_used = max(got.per_gpu_total_bytes)
+            assert best_bf_key is not None
+            if min_cross:
+                self.assertEqual(
+                    (got_ovf, got.weighted_crossings, round(got.max_utilization, 12)),
+                    best_bf_key[:3],
+                    f"Trial {trial} (minimize_crossings=True) diverged",
+                )
+            else:
+                self.assertEqual(
+                    (got_ovf, round(got.max_utilization, 12), got.weighted_crossings),
+                    (best_bf_key[0], best_bf_key[1], best_bf_key[3]),
+                    f"Trial {trial} (minimize_crossings=False) diverged",
+                )
+            self.assertEqual(got_used, best_bf_key[4], f"Trial {trial} max_used tie-break")
+
+    def test_single_gpu_four_v100_topology_and_non_contiguous_compute(self) -> None:
+        # Single GPU: 0 splits, 0 crossings, still enforces dynamic base + loop compute.
+        blocks_1g = [PhysicalBlockSpec(f"L{i}", 2 * GIB, compute_bytes=128 * MIB, exec_count=2) for i in range(4)]
+        p1 = plan_physical_block_split(
+            blocks_1g, [12 * GIB], base_compute_bytes=512 * MIB, loop_compute_factor=2.0, strict=True
+        )
+        self.assertEqual(p1.weighted_crossings, 0)
+        self.assertEqual(p1.physical_splits, 0)
+        self.assertEqual(p1.logical_splits, 0)
+        self.assertEqual(p1.graph_segments, 1)
+        self.assertEqual(p1.total_compute_bytes, 512 * MIB + 4 * 256 * MIB)
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(blocks_1g, [9 * GIB], base_compute_bytes=512 * MIB, loop_compute_factor=2.0, strict=True)
+
+        # 4x 16 GiB V100 topology on a 48-layer looped MoE (~43.6 GiB physical weights).
+        blocks_4g = [
+            PhysicalBlockSpec(
+                f"blk.{i}",
+                900 * MIB if i < 36 else 1000 * MIB,
+                kv_bytes_per_exec=24 * MIB,
+                exec_count=3 if 12 <= i < 24 else 1,
+                is_loop_core=(12 <= i < 24),
+            )
+            for i in range(48)
+        ]
+        p4 = plan_physical_block_split(
+            blocks_4g,
+            [16 * GIB] * 4,
+            reserved_bytes_per_gpu=[512 * MIB, 256 * MIB, 256 * MIB, 512 * MIB],
+            base_compute_bytes=512 * MIB,
+            split_compute_bytes=320 * MIB,
+            minimize_crossings=True,
+            strict=True,
+        )
+        self.assertTrue(p4.fits)
+        self.assertEqual(len(p4.assignments), 4)
+        self.assertEqual(sum(p4.per_gpu_boundary_splits), 2 * p4.weighted_crossings)
+        # Entire 12-block loop core (10.8 GiB + KV) fits intact on a single V100 -> only 3 crossings!
+        self.assertEqual(p4.weighted_crossings, 3)
+
+        # Uniform non-looped 16-layer model on 4x 16 GiB -> exact 4/4/4/4 split, 3 crossings.
+        unif = [PhysicalBlockSpec(f"u{i}", 1 * GIB, kv_bytes_per_exec=64 * MIB) for i in range(16)]
+        pu = plan_physical_block_split(unif, [16 * GIB] * 4, base_compute_bytes=256 * MIB, split_compute_bytes=128 * MIB, strict=True)
+        self.assertEqual([len(a.block_ids) for a in pu.assignments], [4, 4, 4, 4])
+        self.assertEqual(pu.weighted_crossings, 3)
+        self.assertEqual(pu.per_gpu_boundary_splits, (1, 2, 2, 1))
+
+        # Non-contiguous LPT accounting matches evaluate_physical_block_split bit-for-bit.
+        p_nc = plan_physical_block_split(
+            blocks_1g,
+            [6 * GIB, 6 * GIB],
+            contiguous=False,
+            base_compute_bytes=128 * MIB,
+            split_compute_bytes=64 * MIB,
+            strict=True,
+        )
+        ev_nc = evaluate_physical_block_split(
+            blocks_1g,
+            [6 * GIB, 6 * GIB],
+            p_nc.block_to_gpu,
+            base_compute_bytes=128 * MIB,
+            split_compute_bytes=64 * MIB,
+        )
+        self.assertEqual(p_nc.per_gpu_total_bytes, ev_nc.per_gpu_total_bytes)
+        self.assertEqual(p_nc.per_gpu_compute_bytes, ev_nc.per_gpu_compute_bytes)
+
+    def test_loop_split_validation_rejects_zero_exec_count_and_bad_args(self) -> None:
+        b = [PhysicalBlockSpec("a", 100), PhysicalBlockSpec("b", 100)]
+        with self.assertRaises(ValueError):
+            PhysicalBlockSpec("bad", 100, exec_count=0)
+        with self.assertRaises(ValueError):
+            PhysicalBlockSpec("bad", 100, exec_count=-2)
+        with self.assertRaises(ValueError):
+            PhysicalBlockSpec("bad", 100, exec_count=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            PhysicalBlockSpec("bad", 100, compute_bytes=-1)
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], exec_counts=[1, 0])
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], exec_counts={"a": 0})
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], exec_counts={"unknown": 2})
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], exec_counts=[1])
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], execution_order=["a", "a", "b"], exec_counts=[1, 1])
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], execution_order=["a"], exec_counts=[2, 1])
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], base_compute_bytes=-1)
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500, 500], base_compute_bytes=[10])
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], split_compute_bytes=-1)
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], loop_compute_factor=0.0)
+        with self.assertRaises(ValueError):
+            plan_physical_block_split(b, [500], loop_compute_factor=float("nan"))
+
+
+class TestPlanHybridExpertOffload(unittest.TestCase):
+    def test_skewed_looped_24_block_16gib_pins_entire_loop_core(self) -> None:
+        # 24 physical / 48 logical layer looped MoE: 21,798 MiB (21.29 GiB) on 1x 16 GiB GPU.
+        layers = _build_skewed_looped_24_layers()
+        total_w = sum(lyr.total_weight_bytes for lyr in layers)
+        self.assertEqual(total_w, 21798 * MIB)
+        self.assertAlmostEqual(total_w / GIB, 21.287, places=3)
+
+        # 541 + 96 * 48 = 5,149 MiB compute bloat under naive all_exps=CPU!
+        plan = plan_hybrid_expert_offload(
+            layers,
+            16 * GIB,
+            reserved_bytes_per_gpu=1800 * MIB,
+            base_compute_bytes=541 * MIB,
+            split_compute_bytes=48 * MIB,
+            latency_profile=DEFAULT_OFFLOAD_PROFILE_X8,
+            strict=True,
+        )
+        self.assertTrue(plan.fits)
+        self.assertTrue(plan.is_exact)
+        self.assertEqual(plan.strategy, "exact_knapsack_dp")
+
+        # Baselines: all_gpu OOMs severely; all_exps=CPU blows 96 splits (72 in loop core) & 5,149 MiB compute!
+        self.assertFalse(plan.all_gpu_baseline.fits)
+        self.assertEqual(plan.all_cpu_baseline.boundary_crossings, 96)
+        self.assertEqual(plan.all_cpu_baseline.loop_core_crossings, 72)
+        self.assertEqual(plan.all_cpu_baseline.compute_bytes, 5149 * MIB)
+        self.assertEqual(plan.all_cpu_baseline.loop_core_layers_on_gpu, 0)
+
+        # Exact DP keeps ALL 6 prelude + ALL 12 3-pass loop-core layers (blk.0..17) on GPU,
+        # offloading ONLY the 6 giant single-pass tail layers (blk.18..23)!
+        self.assertEqual(plan.gpu_expert_layer_ids, tuple(f"blk.{i}" for i in range(18)))
+        self.assertEqual(plan.cpu_expert_layer_ids, tuple(f"blk.{i}" for i in range(18, 24)))
+        self.assertEqual(plan.loop_core_layers_on_gpu, 12)
+        self.assertEqual(plan.loop_core_layers_total, 12)
+        self.assertEqual(plan.loop_core_crossings, 0)
+        self.assertEqual(plan.boundary_crossings, 12)
+        self.assertEqual(plan.crossings_saved_vs_all_cpu, 84)  # 96 -> 12 (8.0x reduction!)
+        self.assertEqual(plan.compute_bytes, 1117 * MIB)
+        self.assertEqual(plan.compute_bytes_saved_vs_all_cpu, 4032 * MIB)
+        self.assertEqual(plan.total_gpu_bytes, 14587 * MIB)
+        self.assertEqual(plan.headroom_bytes, (16384 - 14587) * MIB)
+        self.assertAlmostEqual(plan.gpu_benefit, 42.0, places=9)
+        self.assertAlmostEqual(plan.total_benefit, 48.0, places=9)
+        self.assertAlmostEqual(plan.gpu_benefit_fraction, 42.0 / 48.0, places=9)
+        self.assertLess(
+            plan.estimated_offload_latency_us,
+            plan.all_cpu_baseline.estimated_offload_latency_us,
+        )
+
+        # Exact conservation: gpu_weight + gpu_expert + cpu_expert == total_w
+        self.assertEqual(
+            plan.gpu_weight_bytes + plan.gpu_expert_bytes + plan.cpu_expert_bytes, total_w
+        )
+        self.assertEqual(
+            plan.reserved_bytes + plan.gpu_weight_bytes + plan.gpu_expert_bytes + plan.kv_bytes + plan.compute_bytes,
+            plan.total_gpu_bytes,
+        )
+
+        # PCIe stream mode: Gen3 x16 strictly faster than Gen3 x8.
+        p_x8 = plan_hybrid_expert_offload(
+            layers,
+            16 * GIB,
+            reserved_bytes_per_gpu=1800 * MIB,
+            base_compute_bytes=541 * MIB,
+            split_compute_bytes=48 * MIB,
+            latency_profile=OffloadLatencyProfile(
+                name="stream_x8",
+                pcie_h2d_gbps=DEFAULT_PCIE_GEN3_X8_GBPS,
+                offload_mode="pcie_stream",
+            ),
+        )
+        p_x16 = plan_hybrid_expert_offload(
+            layers,
+            16 * GIB,
+            reserved_bytes_per_gpu=1800 * MIB,
+            base_compute_bytes=541 * MIB,
+            split_compute_bytes=48 * MIB,
+            latency_profile=OffloadLatencyProfile(
+                name="stream_x16",
+                pcie_h2d_gbps=DEFAULT_PCIE_GEN3_X16_GBPS,
+                offload_mode="pcie_stream",
+            ),
+        )
+        self.assertLess(p_x16.estimated_offload_latency_us, p_x8.estimated_offload_latency_us)
+
+    def test_exact_dp_strictly_beats_greedy_density_knapsack(self) -> None:
+        # Classic 0-1 knapsack trap: greedy picks A (density 1.10, value 66), leaving 40 free;
+        # exact DP picks {B, C} (density 1.00 each, value 100 > 66)!
+        layers = [
+            HybridLayerSpec("A", weight_bytes=0, expert_bytes=60 * MIB, hit_mass=66.0),
+            HybridLayerSpec("B", weight_bytes=0, expert_bytes=50 * MIB, hit_mass=50.0),
+            HybridLayerSpec("C", weight_bytes=0, expert_bytes=50 * MIB, hit_mass=50.0),
+        ]
+        plan = plan_hybrid_expert_offload(layers, 100 * MIB, strict=True)
+        self.assertTrue(plan.is_exact)
+        self.assertEqual(plan.greedy_baseline.gpu_expert_layer_ids, ("A",))
+        self.assertAlmostEqual(plan.greedy_baseline.gpu_benefit, 66.0, places=9)
+        self.assertEqual(plan.gpu_expert_layer_ids, ("B", "C"))
+        self.assertAlmostEqual(plan.gpu_benefit, 100.0, places=9)
+        self.assertAlmostEqual(plan.benefit_gain_vs_greedy, 34.0, places=9)
+
+    def test_negative_net_vram_loop_layer_recovers_when_all_cpu_ooms(self) -> None:
+        # Offloading a 200 MiB 3-pass loop layer with split_compute=50 MiB adds 6*50 = 300 MiB
+        # of compute buffer -> net +100 MiB VRAM penalty! all_exps=CPU OOMs, exact DP FITS!
+        layers = [
+            HybridLayerSpec("loop0", weight_bytes=0, expert_bytes=200 * MIB, exec_count=3, is_loop_core=True),
+            HybridLayerSpec("loop1", weight_bytes=0, expert_bytes=200 * MIB, exec_count=3, is_loop_core=True),
+            HybridLayerSpec("tail0", weight_bytes=0, expert_bytes=900 * MIB, exec_count=1),
+        ]
+        # all_exps=CPU uses (6+6+2)*50 = 700 MiB -> OOM inside 550 MiB!
+        # Keeping loop0+loop1 on GPU uses 200+200 + 2*50 = 500 MiB -> FITS inside 550 MiB!
+        plan = plan_hybrid_expert_offload(
+            layers, 550 * MIB, split_compute_bytes=50 * MIB, strict=True
+        )
+        self.assertFalse(plan.all_cpu_baseline.fits)
+        self.assertTrue(plan.fits)
+        self.assertEqual(plan.gpu_expert_layer_ids, ("loop0", "loop1"))
+        self.assertEqual(plan.total_gpu_bytes, 500 * MIB)
+
+    def test_exact_dp_matches_brute_force_both_boundary_models(self) -> None:
+        rng = random.Random(55123)
+        for trial in range(40):
+            n = rng.randint(4, 9)
+            b_model = "per_layer_expert" if trial % 2 == 0 else "contiguous_fused"
+            contig = (trial % 5 == 0)
+            pin_lp = (trial % 7 == 0)
+            l_lo = rng.randint(0, n - 2)
+            l_hi = rng.randint(l_lo + 1, min(n, l_lo + 4))
+            l_cnt = rng.choice([1, 2, 3])
+            layers: List[HybridLayerSpec] = []
+            for i in range(n):
+                is_dense = (i == 0 and trial % 4 == 0)
+                in_l = l_lo <= i < l_hi
+                layers.append(
+                    HybridLayerSpec(
+                        layer_id=f"L{i}",
+                        weight_bytes=rng.randint(2, 12),
+                        expert_bytes=0 if is_dense else rng.randint(15, 90),
+                        exec_count=l_cnt if in_l else 1,
+                        hit_mass=round(rng.uniform(0.1, 2.0), 3),
+                        is_loop_core=(in_l and l_cnt > 1),
+                        kv_bytes_per_exec=rng.randint(0, 5),
+                    )
+                )
+            split_comp = rng.choice([0, 4, 12, 20])
+            total_all_gpu = sum(lyr.total_weight_bytes + lyr.exec_count * lyr.kv_bytes_per_exec for lyr in layers)
+            budget = max(20, int(total_all_gpu * rng.uniform(0.35, 0.95)))
+
+            plan = plan_hybrid_expert_offload(
+                layers,
+                budget,
+                base_compute_bytes=10,
+                split_compute_bytes=split_comp,
+                boundary_model=b_model,
+                contiguous_gpu=contig,
+                pin_loop_core=pin_lp,
+                latency_profile=DEFAULT_OFFLOAD_PROFILE_X16,
+            )
+            self.assertTrue(plan.is_exact)
+
+            # Brute force over all valid bitmasks.
+            req_mask = sum(
+                (1 << i)
+                for i, lyr in enumerate(layers)
+                if lyr.expert_bytes == 0 or (pin_lp and (lyr.is_loop_core or lyr.exec_count > 1))
+            )
+            if contig:
+                valid_masks = {req_mask}
+                for lo in range(n):
+                    w = req_mask
+                    for hi in range(lo, n):
+                        w |= 1 << hi
+                        valid_masks.add(w)
+            else:
+                valid_masks = {m for m in range(1 << n) if (m & req_mask) == req_mask}
+
+            # Unroll simple flat loop.
+            order: List[int] = []
+            i = 0
+            while i < n:
+                if layers[i].exec_count == 1:
+                    order.append(i)
+                    i += 1
+                else:
+                    j = i
+                    while j < n and layers[j].exec_count == layers[i].exec_count:
+                        j += 1
+                    order.extend(list(range(i, j)) * layers[i].exec_count)
+                    i = j
+
+            best_key = None
+            for m in valid_masks:
+                if b_model == "per_layer_expert":
+                    cross = sum(
+                        2 * layers[k].exec_count
+                        for k in range(n)
+                        if layers[k].expert_bytes > 0 and not ((m >> k) & 1)
+                    )
+                else:
+                    pg = True
+                    cross = 0
+                    for idx in order:
+                        cg = bool((m >> idx) & 1)
+                        if cg != pg:
+                            cross += 1
+                        pg = cg
+                    if not pg:
+                        cross += 1
+                used = (
+                    10
+                    + cross * split_comp
+                    + sum(layers[k].weight_bytes + layers[k].exec_count * layers[k].kv_bytes_per_exec for k in range(n))
+                    + sum(layers[k].expert_bytes for k in range(n) if (m >> k) & 1)
+                )
+                if used <= budget:
+                    ben = sum(layers[k].gpu_benefit for k in range(n) if (m >> k) & 1)
+                    key = (round(ben, 12), -cross, -used)
+                    if best_key is None or key > best_key:
+                        best_key = key
+
+            if best_key is None:
+                self.assertFalse(plan.fits, f"Trial {trial} ({b_model}) falsely claimed fit")
+            else:
+                self.assertTrue(plan.fits, f"Trial {trial} ({b_model}) missed feasible optimum")
+                self.assertEqual(
+                    (round(plan.gpu_benefit, 12), -plan.boundary_crossings, -plan.total_gpu_bytes),
+                    best_key,
+                    f"Trial {trial} ({b_model}, contig={contig}, pin={pin_lp}) suboptimal",
+                )
+                # Optimal non-contiguous DP is always >= greedy density benefit.
+                if not contig and plan.greedy_baseline.fits:
+                    self.assertGreaterEqual(plan.gpu_benefit + 1e-12, plan.greedy_baseline.gpu_benefit)
+
+    def test_ds41_style_non_looped_skewed_hotspot_and_multi_gpu_offload(self) -> None:
+        # 43-layer non-looped MoE profile inspired by DeepSeek-V4.1-Flash layer-skew metrics:
+        # 40 mild-skew core layers + 2 warm late layers + Layer-42 extreme hotspot (top-19 ~95%).
+        layers: List[HybridLayerSpec] = []
+        for i in range(43):
+            if i == 42:
+                exp_mib, hm = 331, 0.95  # 19 * 17.4 MiB hotspot bundle
+            elif i in (40, 41):
+                exp_mib, hm = 450, 0.62
+            else:
+                exp_mib = 661 if (i % 3 == 0) else 500
+                hm = 0.215 + 0.005 * (i % 8)
+            layers.append(
+                HybridLayerSpec(
+                    layer_id=f"L{i}",
+                    weight_bytes=48 * MIB,
+                    expert_bytes=exp_mib * MIB,
+                    exec_count=1,
+                    hit_mass=hm,
+                    is_loop_core=False,
+                    kv_bytes_per_exec=16 * MIB,
+                    active_expert_bytes=104 * MIB,  # 6 active * ~17.4 MiB
+                )
+            )
+        p1 = plan_hybrid_expert_offload(
+            layers,
+            16 * GIB,
+            reserved_bytes_per_gpu=1024 * MIB,
+            base_compute_bytes=512 * MIB,
+            split_compute_bytes=16 * MIB,
+            strict=True,
+        )
+        self.assertTrue(p1.fits)
+        self.assertIn("L42", p1.gpu_expert_layer_ids)
+        self.assertIn("L40", p1.gpu_expert_layer_ids)
+        self.assertIn("L41", p1.gpu_expert_layer_ids)
+        self.assertGreaterEqual(p1.gpu_benefit, p1.greedy_baseline.gpu_benefit - 1e-12)
+
+        # Multi-GPU (2x 16 GiB) offload verifies concrete per-GPU placement & fragmentation trim.
+        loop_layers = _build_skewed_looped_24_layers()
+        p2 = plan_hybrid_expert_offload(
+            loop_layers,
+            [14 * GIB, 14 * GIB],
+            reserved_bytes_per_gpu=[800 * MIB, 600 * MIB],
+            base_compute_bytes=512 * MIB,
+            split_compute_bytes=48 * MIB,
+            inter_gpu_split_compute_bytes=512 * MIB,
+            strict=True,
+        )
+        self.assertTrue(p2.fits)
+        assert p2.gpu_split_plan is not None
+        self.assertTrue(p2.gpu_split_plan.fits)
+        self.assertEqual(p2.loop_core_layers_on_gpu, 12)
+        self.assertEqual(
+            p2.reserved_bytes + p2.gpu_weight_bytes + p2.gpu_expert_bytes + p2.kv_bytes + p2.compute_bytes,
+            p2.total_gpu_bytes,
+        )
+
+    def test_hybrid_validation_infeasible_and_bucket_fallback(self) -> None:
+        with self.assertRaises(ValueError):
+            HybridLayerSpec("", 10, 10)
+        with self.assertRaises(ValueError):
+            HybridLayerSpec("x", 10, 10, exec_count=0)
+        with self.assertRaises(ValueError):
+            HybridLayerSpec("x", 10, 10, exec_count=False)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HybridLayerSpec("x", -1, 10)
+        with self.assertRaises(ValueError):
+            HybridLayerSpec("x", 10, 10, hit_mass=-0.1)
+        with self.assertRaises(ValueError):
+            OffloadLatencyProfile(offload_mode="invalid")
+
+        lyr = HybridLayerSpec("a", 500 * MIB, 500 * MIB, exec_count=1)
+        with self.assertRaises(ValueError):
+            plan_hybrid_expert_offload([], 1 * GIB)
+        with self.assertRaises(ValueError):
+            plan_hybrid_expert_offload([lyr, lyr], 2 * GIB)
+        with self.assertRaises(ValueError):
+            plan_hybrid_expert_offload([lyr], 1 * GIB, boundary_model="bad")
+        with self.assertRaises(ValueError):
+            plan_hybrid_expert_offload([lyr], 100 * MIB, strict=True)
+        infeas = plan_hybrid_expert_offload([lyr], 100 * MIB, strict=False)
+        self.assertFalse(infeas.fits)
+        self.assertLess(infeas.headroom_bytes, 0)
+
+        # Force bucketed fallback with tiny max_states -> remains strictly feasible & marks is_exact=False.
+        items = [(i, 100 + i * 17, 1.0 + i * 0.13, -2) for i in range(12)]
+        mask_fb, is_ex = _solve_exact_knapsack_per_layer(items, 800, 24, max_states=4)
+        self.assertFalse(is_ex)
+        used_fb = sum(cost for idx, cost, _, _ in items if (mask_fb >> idx) & 1)
+        self.assertLessEqual(used_fb, 800)
+        self.assertGreater(used_fb, 0)
+
+
 class TestStaticModuleHygiene(unittest.TestCase):
     def test_spdx_lf_and_clean_room_terms(self) -> None:
-        mod_path = _PY_ROOT / "volta_moe_lab" / "disjoint_peer_cache.py"
-        raw = mod_path.read_bytes()
-        self.assertNotIn(b"\r\n", raw, "Module must use pure LF line endings")
-        text = raw.decode("utf-8")
-        self.assertTrue(text.startswith("# SPDX-License-Identifier: Apache-2.0\n"))
-        # Verify no private IP literals or host-local path markers leaked into the module.
-        for marker in ("192." + "168.", "/home/" + "ai", "C:\\" + "Users", "sm_" + "90", "sm_" + "100"):
-            self.assertNotIn(marker.lower(), text.lower())
-        self.assertIsNone(re.search(r"\bW[34]-[A-Za-z0-9]+", text))
+        for path in (
+            _PY_ROOT / "volta_moe_lab" / "disjoint_peer_cache.py",
+            Path(__file__).resolve(),
+        ):
+            raw = path.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"{path.name} must use pure LF line endings")
+            text = raw.decode("utf-8")
+            self.assertIn("SPDX-License-Identifier: Apache-2.0", text.splitlines()[:2] and "\n".join(text.splitlines()[:2]))
+            # Verify no private IP literals, host-local path markers, or post-FP8 arch terms.
+            for marker in (
+                "192." + "168.",
+                "/home/" + "ai",
+                "C:\\" + "Users",
+                "sm_" + "90",
+                "sm_" + "100",
+                "sm_" + "120",
+            ):
+                self.assertNotIn(marker.lower(), text.lower(), f"{marker!r} leaked in {path.name}")
+            self.assertIsNone(re.search(r"\bW[34]-[A-Za-z0-9]+", text))
 
 
 if __name__ == "__main__":
