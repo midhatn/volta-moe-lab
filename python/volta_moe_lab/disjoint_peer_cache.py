@@ -31,8 +31,20 @@ and weight-tied / looped-depth models on Volta/Turing/Ampere (`sm_70`/`sm_75`/
    Partitions standard or looped / weight-tied models across homogeneous or
    heterogeneous GPUs by *unique physical block footprint* (counting tied
    weight blocks once, while charging per-execution dynamic KV/recurrence
-   state to the owning GPU). Avoids GPU-0 OOM and core weight duplication
-   caused by naive logical-layer splitting.
+   state to the owning GPU). Supports explicit per-block loop multiplicity
+   (``exec_counts`` / ``PhysicalBlockSpec.exec_count``), weighted loop-crossing
+   accounting, and a per-GPU dynamic compute-buffer budget model
+   (``base_compute_bytes + split_compute_bytes * boundary_splits`` plus
+   per-block ``compute_bytes`` with ``loop_compute_factor`` amplification) to
+   avoid loop-core compute-buffer OOM cliffs on tight ``16 GiB`` GPUs.
+
+3. :func:`plan_hybrid_expert_offload`:
+   Clean-room single- and multi-GPU hybrid GPU+CPU expert offload planner
+   solving exact 0-1 knapsack / Pareto-frontier DP maximizing GPU-resident
+   ``exec_count * hit_mass`` subject to
+   ``weight_bytes + dynamic_compute_bytes(splits) <= budget_bytes``, with
+   PCIe/DDR4 offload latency modeling and apples-to-apples greedy density,
+   naive ``all_exps=CPU``, and ``all_gpu`` baselines.
 """
 
 from __future__ import annotations
@@ -68,6 +80,14 @@ def _check_nonneg_finite(name: str, value: float) -> float:
     if not math.isfinite(fval) or fval < 0.0:
         raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
     return fval
+
+
+def _check_strict_int(name: str, value: object, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    return int(value)
 
 
 @dataclass(frozen=True)
@@ -1366,6 +1386,9 @@ class PhysicalBlockSpec:
     kv_bytes_per_exec: int = 0
     activation_bytes: int = 0
     label: str = ""
+    compute_bytes: int = 0
+    exec_count: int = 1
+    is_loop_core: bool = False
 
     def __post_init__(self) -> None:
         if not self.block_id:
@@ -1380,6 +1403,8 @@ class PhysicalBlockSpec:
             raise ValueError(
                 f"activation_bytes must be >= 0, got {self.activation_bytes!r}"
             )
+        _check_strict_int("compute_bytes", self.compute_bytes, min_value=0)
+        _check_strict_int("exec_count", self.exec_count, min_value=1)
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1422,14 @@ class GpuBlockAssignment:
     total_used_bytes: int
     headroom_bytes: int
     utilization: float
+    compute_bytes: int = 0
+    boundary_splits: int = 0
+    logical_segments: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        """Alias for ``total_used_bytes`` (reserved + weight + kv + activation + compute)."""
+        return self.total_used_bytes
 
 
 @dataclass(frozen=True)
@@ -1410,6 +1443,7 @@ class NaiveLogicalSplitBaseline:
     duplicated_weight_bytes: int
     would_oom: bool
     oom_gpus: Tuple[int, ...]
+    gpu_compute_bytes: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1429,10 +1463,247 @@ class PhysicalBlockSplitPlan:
     overflow_gpus: Tuple[int, ...]
     naive_logical: NaiveLogicalSplitBaseline
     weight_bytes_saved_vs_naive: int
+    total_compute_bytes: int = 0
+    physical_splits: int = 0
+    logical_splits: int = 0
+    weighted_crossings: int = 0
+    graph_segments: int = 0
+
+    @property
+    def per_gpu_weight_bytes(self) -> Tuple[int, ...]:
+        return tuple(a.weight_bytes for a in self.assignments)
+
+    @property
+    def per_gpu_compute_bytes(self) -> Tuple[int, ...]:
+        return tuple(a.compute_bytes for a in self.assignments)
+
+    @property
+    def per_gpu_total_bytes(self) -> Tuple[int, ...]:
+        return tuple(a.total_used_bytes for a in self.assignments)
+
+    @property
+    def per_gpu_headroom_bytes(self) -> Tuple[int, ...]:
+        return tuple(a.headroom_bytes for a in self.assignments)
+
+    @property
+    def per_gpu_boundary_splits(self) -> Tuple[int, ...]:
+        return tuple(a.boundary_splits for a in self.assignments)
 
 
 def _count_transitions(seq: Sequence[int]) -> int:
     return sum(1 for a, b in zip(seq, seq[1:]) if a != b)
+
+
+def _count_segments_per_gpu(seq: Sequence[int], num_gpus: int) -> Tuple[int, ...]:
+    counts = [0] * num_gpus
+    prev: Optional[int] = None
+    for g in seq:
+        if g != prev:
+            counts[g] += 1
+            prev = g
+    return tuple(counts)
+
+
+def _synthesize_loop_execution_order(
+    block_ids: Sequence[str],
+    counts: Sequence[int],
+) -> Tuple[str, ...]:
+    """Expand physical blocks with per-block ``exec_count >= 1`` into a
+    canonical unrolled logical sequence preserving exact execution frequencies
+    and contiguous loop-core recurrence edges.
+
+    - A maximal contiguous run where all counts are divisible by ``m = min > 1``
+      is expanded recursively and repeated ``m`` times (handling both flat
+      ``prelude + core * L + coda`` loops and nested divisible loops).
+    - Non-divisible heterogeneous runs peel active passes while preserving
+      first-appearance block order and exact per-block counts.
+    """
+    n = len(block_ids)
+    if n == 0:
+        return ()
+
+    def _expand(ids_slice: Sequence[str], cnt_slice: Sequence[int]) -> List[str]:
+        out: List[str] = []
+        i = 0
+        m_len = len(ids_slice)
+        while i < m_len:
+            if cnt_slice[i] == 1:
+                out.append(ids_slice[i])
+                i += 1
+                continue
+            j = i
+            min_c = cnt_slice[i]
+            while j < m_len and cnt_slice[j] > 1:
+                if cnt_slice[j] < min_c:
+                    min_c = cnt_slice[j]
+                j += 1
+            sub_ids = ids_slice[i:j]
+            sub_cnt = cnt_slice[i:j]
+            if all(c % min_c == 0 for c in sub_cnt):
+                unit = _expand(sub_ids, [c // min_c for c in sub_cnt])
+                out.extend(unit * min_c)
+            else:
+                rem = list(sub_cnt)
+                while True:
+                    progressed = False
+                    for k, bid in enumerate(sub_ids):
+                        if rem[k] > 0:
+                            out.append(bid)
+                            rem[k] -= 1
+                            progressed = True
+                    if not progressed:
+                        break
+            i = j
+        return out
+
+    return tuple(_expand(block_ids, counts))
+
+
+def _resolve_base_compute(
+    base_compute_bytes: Union[int, Sequence[int]],
+    num_gpus: int,
+) -> Tuple[int, ...]:
+    if isinstance(base_compute_bytes, (int, bool)):
+        val = _check_strict_int("base_compute_bytes", base_compute_bytes, min_value=0)
+        return tuple(val for _ in range(num_gpus))
+    vals = tuple(
+        _check_strict_int("base_compute_bytes element", v, min_value=0)
+        for v in base_compute_bytes
+    )
+    if len(vals) != num_gpus:
+        raise ValueError(
+            f"base_compute_bytes length ({len(vals)}) != num_gpus ({num_gpus})"
+        )
+    return vals
+
+
+def _resolve_exec_order_and_counts(
+    blocks: Sequence[PhysicalBlockSpec],
+    spec_map: Mapping[str, PhysicalBlockSpec],
+    execution_order: Optional[Sequence[str]],
+    exec_counts: Optional[Union[Sequence[int], Mapping[str, int]]],
+) -> Tuple[Tuple[str, ...], Dict[str, int]]:
+    explicit_counts: Optional[Dict[str, int]] = None
+    if exec_counts is not None:
+        if isinstance(exec_counts, Mapping):
+            explicit_counts = {}
+            for raw_k, raw_v in exec_counts.items():
+                k = str(raw_k)
+                if k not in spec_map:
+                    raise ValueError(f"exec_counts references unknown block_id={k!r}")
+                explicit_counts[k] = _check_strict_int(
+                    f"exec_counts[{k!r}]", raw_v, min_value=1
+                )
+            for b in blocks:
+                if b.block_id not in explicit_counts:
+                    explicit_counts[b.block_id] = b.exec_count
+        else:
+            if isinstance(exec_counts, (str, bytes)):
+                raise ValueError("exec_counts must be a sequence of ints or mapping")
+            seq = list(exec_counts)
+            if len(seq) != len(blocks):
+                raise ValueError(
+                    f"exec_counts length ({len(seq)}) != len(blocks) ({len(blocks)})"
+                )
+            explicit_counts = {}
+            for b, raw_v in zip(blocks, seq):
+                explicit_counts[b.block_id] = _check_strict_int(
+                    f"exec_counts[{b.block_id!r}]", raw_v, min_value=1
+                )
+
+    has_spec_loop = any(b.exec_count > 1 for b in blocks)
+
+    if execution_order is None:
+        ids = [b.block_id for b in blocks]
+        if explicit_counts is None and not has_spec_loop:
+            return tuple(ids), {bid: 1 for bid in ids}
+        cnt_map = (
+            explicit_counts
+            if explicit_counts is not None
+            else {b.block_id: b.exec_count for b in blocks}
+        )
+        unrolled = _synthesize_loop_execution_order(ids, [cnt_map[bid] for bid in ids])
+        return unrolled, dict(cnt_map)
+
+    raw_order = tuple(str(bid) for bid in execution_order)
+    for bid in raw_order:
+        if bid not in spec_map:
+            raise ValueError(f"execution_order references unknown block_id={bid!r}")
+
+    occ: Dict[str, int] = {b.block_id: 0 for b in blocks}
+    for bid in raw_order:
+        occ[bid] += 1
+
+    if explicit_counts is None and not has_spec_loop:
+        return raw_order, occ
+
+    target = (
+        explicit_counts
+        if explicit_counts is not None
+        else {b.block_id: b.exec_count for b in blocks}
+    )
+    order_is_unique = len(raw_order) == len(set(raw_order))
+    if order_is_unique and raw_order:
+        if explicit_counts is not None:
+            missing = [b.block_id for b in blocks if occ[b.block_id] == 0]
+            if missing:
+                raise ValueError(
+                    f"exec_counts supplied for block(s) omitted from execution_order: {missing}"
+                )
+        unrolled = _synthesize_loop_execution_order(
+            raw_order, [target[bid] for bid in raw_order]
+        )
+        out_counts = {b.block_id: (target[b.block_id] if occ[b.block_id] else 0) for b in blocks}
+        return unrolled, out_counts
+
+    # Already unrolled sequence: verify no conflicting counts were passed.
+    if explicit_counts is not None:
+        mismatches = [
+            (b.block_id, occ[b.block_id], explicit_counts[b.block_id])
+            for b in blocks
+            if occ[b.block_id] != explicit_counts[b.block_id]
+        ]
+        if mismatches:
+            raise ValueError(
+                "Conflicting exec_counts passed alongside unrolled execution_order: "
+                f"{mismatches[:4]}"
+            )
+    else:
+        mismatches = [
+            (b.block_id, occ[b.block_id], b.exec_count)
+            for b in blocks
+            if occ[b.block_id] > 0 and occ[b.block_id] != b.exec_count
+        ]
+        if mismatches:
+            raise ValueError(
+                "PhysicalBlockSpec.exec_count conflicts with unrolled execution_order: "
+                f"{mismatches[:4]}"
+            )
+    return raw_order, occ
+
+
+def _gpu_compute_bytes(
+    *,
+    active: bool,
+    base_comp: int,
+    split_comp: int,
+    n_boundaries: int,
+    raw_nonloop_comp: int,
+    raw_loop_comp: int,
+    loop_compute_factor: float,
+    has_loop_block: bool,
+    loop_core_compute_bytes: int,
+) -> int:
+    if not active:
+        return 0
+    if raw_loop_comp == 0:
+        loop_blk = 0
+    elif loop_compute_factor == 1.0:
+        loop_blk = raw_loop_comp
+    else:
+        loop_blk = int(math.ceil(raw_loop_comp * loop_compute_factor))
+    extra_loop = loop_core_compute_bytes if has_loop_block else 0
+    return base_comp + split_comp * n_boundaries + raw_nonloop_comp + loop_blk + extra_loop
 
 
 def _compute_naive_logical_baseline(
@@ -1441,28 +1712,66 @@ def _compute_naive_logical_baseline(
     budgets: Tuple[int, ...],
     reserved: Tuple[int, ...],
     unique_weight_total: int,
+    *,
+    is_loop_map: Optional[Mapping[str, bool]] = None,
+    base_compute: Optional[Tuple[int, ...]] = None,
+    split_compute_bytes: int = 0,
+    loop_compute_factor: float = 1.0,
+    loop_core_compute_bytes: int = 0,
 ) -> NaiveLogicalSplitBaseline:
     g = len(budgets)
     n_log = len(exec_order)
+    base_comp_t = base_compute if base_compute is not None else tuple(0 for _ in range(g))
+    loop_m = is_loop_map if is_loop_map is not None else {}
+
     base_q, rem = divmod(n_log, g)
-    counts: List[int] = []
-    w_bytes: List[int] = []
-    kv_bytes: List[int] = []
-    tot_bytes: List[int] = []
-    oom: List[int] = []
+    slices: List[Sequence[str]] = []
     cursor = 0
     for r in range(g):
         cnt = base_q + (1 if r < rem else 0)
-        sl = exec_order[cursor : cursor + cnt]
+        slices.append(exec_order[cursor : cursor + cnt])
         cursor += cnt
-        counts.append(cnt)
+
+    non_empty_ranks = [r for r, sl in enumerate(slices) if sl]
+    first_ne = non_empty_ranks[0] if non_empty_ranks else -1
+    last_ne = non_empty_ranks[-1] if non_empty_ranks else -1
+
+    counts: List[int] = []
+    w_bytes: List[int] = []
+    kv_bytes: List[int] = []
+    comp_bytes: List[int] = []
+    tot_bytes: List[int] = []
+    oom: List[int] = []
+    for r, sl in enumerate(slices):
+        counts.append(len(sl))
         seen = set(sl)
         wb = sum(spec_map[bid].weight_bytes for bid in seen)
         kv = sum(spec_map[bid].kv_bytes_per_exec for bid in sl)
         act = max((spec_map[bid].activation_bytes for bid in seen), default=0)
-        used = reserved[r] + wb + kv + act
+        n_bound = 0
+        if sl:
+            if r > first_ne:
+                n_bound += 1
+            if r < last_ne:
+                n_bound += 1
+        raw_nl = sum(spec_map[bid].compute_bytes for bid in seen if not loop_m.get(bid, False))
+        raw_lp = sum(spec_map[bid].compute_bytes for bid in seen if loop_m.get(bid, False))
+        has_lp = any(loop_m.get(bid, False) for bid in seen)
+        comp = _gpu_compute_bytes(
+            active=bool(sl),
+            base_comp=base_comp_t[r],
+            split_comp=split_compute_bytes,
+            n_boundaries=n_bound,
+            raw_nonloop_comp=raw_nl,
+            raw_loop_comp=raw_lp,
+            loop_compute_factor=loop_compute_factor,
+            has_loop_block=has_lp,
+            loop_core_compute_bytes=loop_core_compute_bytes,
+        )
+        used = reserved[r] + wb + kv + act + comp
         w_bytes.append(wb)
         kv_bytes.append(kv)
+        comp_bytes.append(comp)
         tot_bytes.append(used)
         if used > budgets[r]:
             oom.append(r)
@@ -1476,246 +1785,54 @@ def _compute_naive_logical_baseline(
         duplicated_weight_bytes=dup_w,
         would_oom=bool(oom),
         oom_gpus=tuple(oom),
+        gpu_compute_bytes=tuple(comp_bytes),
     )
 
 
-def plan_physical_block_split(
-    blocks: Sequence[PhysicalBlockSpec],
-    gpu_vram_budgets_bytes: Sequence[int],
+def _assemble_split_plan(
     *,
-    execution_order: Optional[Sequence[str]] = None,
-    reserved_bytes_per_gpu: Optional[Sequence[int]] = None,
-    kv_follows_owner: bool = True,
-    contiguous: bool = True,
-    strict: bool = False,
+    ordered_ids: Sequence[str],
+    gpu_blocks: Sequence[Sequence[str]],
+    spec_map: Mapping[str, PhysicalBlockSpec],
+    exec_order: Sequence[str],
+    exec_counts: Mapping[str, int],
+    is_loop_map: Mapping[str, bool],
+    budgets: Tuple[int, ...],
+    reserved: Tuple[int, ...],
+    base_comp: Tuple[int, ...],
+    split_compute_bytes: int,
+    loop_compute_factor: float,
+    loop_core_compute_bytes: int,
+    kv_follows_owner: bool,
+    unique_weight_total: int,
+    total_kv: int,
+    naive: NaiveLogicalSplitBaseline,
 ) -> PhysicalBlockSplitPlan:
-    """Split physical weight blocks across homogeneous or heterogeneous GPUs.
-
-    Deduplicates looped / weight-tied layers by ``block_id`` so each physical
-    weight block is placed on *exactly one* GPU (``weight_bytes`` counted once),
-    while dynamic KV / recurrence state is charged per logical execution
-    (``exec_count * kv_bytes_per_exec``) when ``kv_follows_owner=True``.
-
-    Parameters
-    ----------
-    blocks:
-        Unique physical block definitions.
-    gpu_vram_budgets_bytes:
-        Per-GPU total VRAM budget in bytes (homogeneous or heterogeneous).
-    execution_order:
-        Unrolled logical sequence of ``block_id``s (for example,
-        ``prelude + core * T + coda`` for a ``T``-iteration looped model).
-        Defaults to ``[b.block_id for b in blocks]``.
-    reserved_bytes_per_gpu:
-        Optional fixed per-GPU overhead (embeddings, ``lm_head``, CUDA context,
-        scratch workspaces). Defaults to zeros.
-    kv_follows_owner:
-        When ``True`` (default), each execution of a tied block stores its
-        separate KV cache state on the GPU owning that physical weight block.
-    contiguous:
-        When ``True`` (default), finds the globally optimal contiguous partition
-        of unique blocks (in first-appearance order) minimizing overflow, then
-        peak utilization ratio ``max_g(used_g / budget_g)``, then cross-GPU
-        handoffs along ``execution_order``. When ``False``, uses deterministic
-        min-utilization LPT bin packing for tight heterogeneous fits.
-    strict:
-        When ``True``, raises ``ValueError`` if the resulting split exceeds any
-        GPU's VRAM budget.
-    """
-    if not gpu_vram_budgets_bytes:
-        raise ValueError("gpu_vram_budgets_bytes must be non-empty")
-    budgets = tuple(int(b) for b in gpu_vram_budgets_bytes)
-    if any(b <= 0 for b in budgets):
-        raise ValueError(f"All GPU budgets must be > 0, got {budgets!r}")
     num_gpus = len(budgets)
-
-    if reserved_bytes_per_gpu is None:
-        reserved = tuple(0 for _ in range(num_gpus))
-    else:
-        reserved = tuple(int(r) for r in reserved_bytes_per_gpu)
-        if len(reserved) != num_gpus:
-            raise ValueError(
-                f"reserved_bytes_per_gpu length ({len(reserved)}) != num_gpus ({num_gpus})"
-            )
-        if any(r < 0 for r in reserved):
-            raise ValueError(f"All reserved bytes must be >= 0, got {reserved!r}")
-
-    spec_map: Dict[str, PhysicalBlockSpec] = {}
-    for spec in blocks:
-        if spec.block_id in spec_map:
-            raise ValueError(f"Duplicate PhysicalBlockSpec block_id={spec.block_id!r}")
-        spec_map[spec.block_id] = spec
-
-    if execution_order is None:
-        exec_order = tuple(b.block_id for b in blocks)
-    else:
-        exec_order = tuple(str(bid) for bid in execution_order)
-        for bid in exec_order:
-            if bid not in spec_map:
-                raise ValueError(
-                    f"execution_order references unknown block_id={bid!r}"
-                )
-
-    # First-appearance order of unique blocks executed, followed by any unexecuted blocks.
-    ordered_ids: List[str] = []
-    exec_counts: Dict[str, int] = {b.block_id: 0 for b in blocks}
-    seen_order: Set[str] = set()
-    for bid in exec_order:
-        exec_counts[bid] += 1
-        if bid not in seen_order:
-            seen_order.add(bid)
-            ordered_ids.append(bid)
-    for b in blocks:
-        if b.block_id not in seen_order:
-            seen_order.add(b.block_id)
-            ordered_ids.append(b.block_id)
-
-    n_blocks = len(ordered_ids)
-    w_arr = [spec_map[bid].weight_bytes for bid in ordered_ids]
-    kv_arr = [
-        (exec_counts[bid] * spec_map[bid].kv_bytes_per_exec) if kv_follows_owner else 0
-        for bid in ordered_ids
-    ]
-    act_arr = [spec_map[bid].activation_bytes for bid in ordered_ids]
-    unique_weight_total = sum(w_arr)
-    total_kv = sum(kv_arr)
-
-    naive = _compute_naive_logical_baseline(
-        spec_map, exec_order, budgets, reserved, unique_weight_total
-    )
-
-    gpu_blocks: List[List[str]]
-    if n_blocks == 0:
-        gpu_blocks = [[] for _ in range(num_gpus)]
-    elif num_gpus == 1:
-        gpu_blocks = [list(ordered_ids)]
-    elif contiguous:
-        # Prefix sums for O(1) slice weight & KV lookups.
-        pw = [0] * (n_blocks + 1)
-        pk = [0] * (n_blocks + 1)
-        for i in range(n_blocks):
-            pw[i + 1] = pw[i] + w_arr[i]
-            pk[i + 1] = pk[i] + kv_arr[i]
-
-        # Precompute range max activation bytes: max_act[i][j] for slice [i, j).
-        max_act = [[0] * (n_blocks + 1) for _ in range(n_blocks + 1)]
-        for i in range(n_blocks):
-            cur = 0
-            row = max_act[i]
-            for j in range(i + 1, n_blocks + 1):
-                if act_arr[j - 1] > cur:
-                    cur = act_arr[j - 1]
-                row[j] = cur
-
-        def _slice_cost(g_idx: int, lo: int, hi: int) -> Tuple[int, float, int]:
-            wb = pw[hi] - pw[lo]
-            kv = pk[hi] - pk[lo]
-            act = max_act[lo][hi] if hi > lo else 0
-            used = reserved[g_idx] + wb + kv + act
-            ovf = 1 if used > budgets[g_idx] else 0
-            util = used / float(budgets[g_idx])
-            return (ovf, util, used)
-
-        # Transition matrix between consecutive unique-order indices along execution_order.
-        id_to_pos = {bid: idx for idx, bid in enumerate(ordered_ids)}
-        exec_edges: List[Tuple[int, int]] = [
-            (id_to_pos[a], id_to_pos[b]) for a, b in zip(exec_order, exec_order[1:]) if a != b
-        ]
-
-        # Exact DP over (gpu_count g in 1..num_gpus, prefix_len j in 0..n_blocks).
-        # Tracks (any_overflow, max_util_rounded, max_util, internal_cut_penalty, max_used, splits).
-        inf_key = (2, float("inf"), float("inf"), 1 << 60, 1 << 62, ())
-        dp: List[List[Tuple[int, float, float, int, int, Tuple[int, ...]]]] = [
-            [inf_key] * (n_blocks + 1) for _ in range(num_gpus + 1)
-        ]
-        # Precompute cut_weight[lo][hi]: edges crossing between [0, lo) and [lo, hi) is lower bound;
-        # even simpler: for each block pair (u, v), an edge crosses iff u and v land on different GPUs.
-        # Within slice [lo, hi), edges with BOTH endpoints in [lo, hi) are SAVED (kept local).
-        edge_counts: Dict[Tuple[int, int], int] = {}
-        total_edges = len(exec_edges)
-        for u, v in exec_edges:
-            a, b = (u, v) if u < v else (v, u)
-            edge_counts[(a, b)] = edge_counts.get((a, b), 0) + 1
-
-        saved_in_slice = [[0] * (n_blocks + 1) for _ in range(n_blocks + 1)]
-        for (a, b), cnt in edge_counts.items():
-            for lo in range(0, a + 1):
-                row = saved_in_slice[lo]
-                for hi in range(b + 1, n_blocks + 1):
-                    row[hi] += cnt
-
-        for j in range(n_blocks + 1):
-            ovf, util, used = _slice_cost(0, 0, j)
-            saved = saved_in_slice[0][j]
-            dp[1][j] = (ovf, round(util, 12), util, total_edges - saved, used, (j,))
-
-        for g in range(2, num_gpus + 1):
-            prev = dp[g - 1]
-            cur_row = dp[g]
-            for j in range(n_blocks + 1):
-                best = inf_key
-                for i in range(j + 1):
-                    p_ovf, _p_ur, p_u, p_cut, p_used, p_sp = prev[i]
-                    if p_ovf == 2:
-                        continue
-                    s_ovf, s_u, s_used = _slice_cost(g - 1, i, j)
-                    c_ovf = 1 if (p_ovf or s_ovf) else 0
-                    c_u = p_u if p_u >= s_u else s_u
-                    c_cut = p_cut - saved_in_slice[i][j]
-                    c_used = p_used if p_used >= s_used else s_used
-                    cand = (c_ovf, round(c_u, 12), c_u, c_cut, c_used, p_sp + (j,))
-                    if cand < best:
-                        best = cand
-                cur_row[j] = best
-
-        splits = dp[num_gpus][n_blocks][5]
-        gpu_blocks = []
-        lo = 0
-        for hi in splits:
-            gpu_blocks.append(ordered_ids[lo:hi])
-            lo = hi
-    else:
-        # Non-contiguous deterministic LPT bin packing minimizing post-placement utilization.
-        gpu_blocks = [[] for _ in range(num_gpus)]
-        g_w = [0] * num_gpus
-        g_kv = [0] * num_gpus
-        g_act = [0] * num_gpus
-        items = sorted(
-            range(n_blocks),
-            key=lambda i: (-(w_arr[i] + kv_arr[i]), -act_arr[i], i),
-        )
-        for idx in items:
-            def _place_key(r: int) -> Tuple[int, float, int, int]:
-                new_used = (
-                    reserved[r]
-                    + g_w[r]
-                    + w_arr[idx]
-                    + g_kv[r]
-                    + kv_arr[idx]
-                    + max(g_act[r], act_arr[idx])
-                )
-                ovf = 1 if new_used > budgets[r] else 0
-                return (ovf, new_used / float(budgets[r]), new_used, r)
-
-            tgt = min(range(num_gpus), key=_place_key)
-            gpu_blocks[tgt].append(ordered_ids[idx])
-            g_w[tgt] += w_arr[idx]
-            g_kv[tgt] += kv_arr[idx]
-            if act_arr[idx] > g_act[tgt]:
-                g_act[tgt] = act_arr[idx]
-        # Keep each GPU's block list in canonical first-appearance order.
-        order_pos = {bid: i for i, bid in enumerate(ordered_ids)}
-        for bl in gpu_blocks:
-            bl.sort(key=lambda bid: order_pos[bid])
-
     block_to_gpu: Dict[str, int] = {}
+    for r in range(num_gpus):
+        for bid in gpu_blocks[r]:
+            block_to_gpu[bid] = r
+
+    logical_gpus = tuple(block_to_gpu[bid] for bid in exec_order)
+    transitions = _count_transitions(logical_gpus)
+    physical_gpus = [block_to_gpu[bid] for bid in ordered_ids]
+    physical_splits = _count_transitions(physical_gpus)
+    segs_per_gpu = _count_segments_per_gpu(logical_gpus, num_gpus)
+
+    # Exact incident cross-GPU boundary count per GPU along exec_order.
+    boundaries_per_gpu = [0] * num_gpus
+    for ga, gb in zip(logical_gpus, logical_gpus[1:]):
+        if ga != gb:
+            boundaries_per_gpu[ga] += 1
+            boundaries_per_gpu[gb] += 1
+
     assignments: List[GpuBlockAssignment] = []
     overflow_gpus: List[int] = []
     max_util = 0.0
+    total_comp = 0
     for r in range(num_gpus):
         bids = tuple(gpu_blocks[r])
-        for bid in bids:
-            block_to_gpu[bid] = r
         wb = sum(spec_map[bid].weight_bytes for bid in bids)
         kv = sum(
             (exec_counts[bid] * spec_map[bid].kv_bytes_per_exec)
@@ -1725,7 +1842,22 @@ def plan_physical_block_split(
         )
         act = max((spec_map[bid].activation_bytes for bid in bids), default=0)
         log_cnt = sum(exec_counts[bid] for bid in bids)
-        used = reserved[r] + wb + kv + act
+        raw_nl = sum(spec_map[bid].compute_bytes for bid in bids if not is_loop_map[bid])
+        raw_lp = sum(spec_map[bid].compute_bytes for bid in bids if is_loop_map[bid])
+        has_lp = any(is_loop_map[bid] for bid in bids)
+        comp = _gpu_compute_bytes(
+            active=bool(bids),
+            base_comp=base_comp[r],
+            split_comp=split_compute_bytes,
+            n_boundaries=boundaries_per_gpu[r],
+            raw_nonloop_comp=raw_nl,
+            raw_loop_comp=raw_lp,
+            loop_compute_factor=loop_compute_factor,
+            has_loop_block=has_lp,
+            loop_core_compute_bytes=loop_core_compute_bytes,
+        )
+        total_comp += comp
+        used = reserved[r] + wb + kv + act + comp
         headroom = budgets[r] - used
         util = used / float(budgets[r])
         if util > max_util:
@@ -1745,18 +1877,18 @@ def plan_physical_block_split(
                 total_used_bytes=used,
                 headroom_bytes=headroom,
                 utilization=util,
+                compute_bytes=comp,
+                boundary_splits=boundaries_per_gpu[r],
+                logical_segments=segs_per_gpu[r],
             )
         )
 
-    logical_gpus = tuple(block_to_gpu[bid] for bid in exec_order)
-    transitions = _count_transitions(logical_gpus)
     fits = not overflow_gpus
-
-    plan = PhysicalBlockSplitPlan(
+    return PhysicalBlockSplitPlan(
         assignments=tuple(assignments),
         block_to_gpu=block_to_gpu,
         logical_layer_gpus=logical_gpus,
-        unique_block_count=n_blocks,
+        unique_block_count=len(ordered_ids),
         logical_layer_count=len(exec_order),
         total_unique_weight_bytes=unique_weight_total,
         total_kv_bytes=total_kv,
@@ -1766,10 +1898,1641 @@ def plan_physical_block_split(
         overflow_gpus=tuple(overflow_gpus),
         naive_logical=naive,
         weight_bytes_saved_vs_naive=naive.duplicated_weight_bytes,
+        total_compute_bytes=total_comp,
+        physical_splits=physical_splits,
+        logical_splits=transitions,
+        weighted_crossings=transitions,
+        graph_segments=sum(segs_per_gpu),
     )
-    if strict and not fits:
+
+
+def evaluate_physical_block_split(
+    blocks: Sequence[PhysicalBlockSpec],
+    gpu_vram_budgets_bytes: Sequence[int],
+    block_to_gpu: Mapping[str, int],
+    *,
+    execution_order: Optional[Sequence[str]] = None,
+    reserved_bytes_per_gpu: Optional[Sequence[int]] = None,
+    kv_follows_owner: bool = True,
+    exec_counts: Optional[Union[Sequence[int], Mapping[str, int]]] = None,
+    base_compute_bytes: Union[int, Sequence[int]] = 0,
+    split_compute_bytes: int = 0,
+    loop_compute_factor: float = 1.0,
+    loop_core_compute_bytes: int = 0,
+) -> PhysicalBlockSplitPlan:
+    """Re-account an explicit ``block_to_gpu`` mapping under the exact same
+    weight, KV, loop-crossing, and dynamic compute-buffer budget model used by
+    :func:`plan_physical_block_split` (e.g. to check whether a naive weight-only
+    split overflows dynamic compute headroom).
+    """
+    if not gpu_vram_budgets_bytes:
+        raise ValueError("gpu_vram_budgets_bytes must be non-empty")
+    budgets = tuple(int(b) for b in gpu_vram_budgets_bytes)
+    if any(b <= 0 for b in budgets):
+        raise ValueError(f"All GPU budgets must be > 0, got {budgets!r}")
+    num_gpus = len(budgets)
+
+    if reserved_bytes_per_gpu is None:
+        reserved = tuple(0 for _ in range(num_gpus))
+    else:
+        reserved = tuple(int(r) for r in reserved_bytes_per_gpu)
+        if len(reserved) != num_gpus:
+            raise ValueError(
+                f"reserved_bytes_per_gpu length ({len(reserved)}) != num_gpus ({num_gpus})"
+            )
+        if any(r < 0 for r in reserved):
+            raise ValueError(f"All reserved bytes must be >= 0, got {reserved!r}")
+
+    base_comp = _resolve_base_compute(base_compute_bytes, num_gpus)
+    split_comp = _check_strict_int("split_compute_bytes", split_compute_bytes, min_value=0)
+    loop_core_comp = _check_strict_int(
+        "loop_core_compute_bytes", loop_core_compute_bytes, min_value=0
+    )
+    loop_fac = _check_positive_finite("loop_compute_factor", loop_compute_factor)
+
+    spec_map: Dict[str, PhysicalBlockSpec] = {}
+    for spec in blocks:
+        if spec.block_id in spec_map:
+            raise ValueError(f"Duplicate PhysicalBlockSpec block_id={spec.block_id!r}")
+        spec_map[spec.block_id] = spec
+
+    exec_order, eff_counts = _resolve_exec_order_and_counts(
+        blocks, spec_map, execution_order, exec_counts
+    )
+    ordered_ids: List[str] = []
+    seen_order: Set[str] = set()
+    for bid in exec_order:
+        if bid not in seen_order:
+            seen_order.add(bid)
+            ordered_ids.append(bid)
+    for b in blocks:
+        if b.block_id not in seen_order:
+            seen_order.add(b.block_id)
+            ordered_ids.append(b.block_id)
+
+    if set(block_to_gpu.keys()) != set(spec_map.keys()):
+        raise ValueError("block_to_gpu keys must match PhysicalBlockSpec block_ids exactly")
+    gpu_blocks: List[List[str]] = [[] for _ in range(num_gpus)]
+    for bid in ordered_ids:
+        r = _check_strict_int(f"block_to_gpu[{bid!r}]", block_to_gpu[bid], min_value=0)
+        if r >= num_gpus:
+            raise ValueError(f"block_to_gpu[{bid!r}]={r} out of range [0, {num_gpus - 1}]")
+        gpu_blocks[r].append(bid)
+
+    is_loop_map = {
+        bid: (spec_map[bid].is_loop_core or eff_counts[bid] > 1) for bid in ordered_ids
+    }
+    unique_weight_total = sum(spec_map[bid].weight_bytes for bid in ordered_ids)
+    total_kv = sum(
+        (eff_counts[bid] * spec_map[bid].kv_bytes_per_exec) if kv_follows_owner else 0
+        for bid in ordered_ids
+    )
+    naive = _compute_naive_logical_baseline(
+        spec_map,
+        exec_order,
+        budgets,
+        reserved,
+        unique_weight_total,
+        is_loop_map=is_loop_map,
+        base_compute=base_comp,
+        split_compute_bytes=split_comp,
+        loop_compute_factor=loop_fac,
+        loop_core_compute_bytes=loop_core_comp,
+    )
+    return _assemble_split_plan(
+        ordered_ids=ordered_ids,
+        gpu_blocks=gpu_blocks,
+        spec_map=spec_map,
+        exec_order=exec_order,
+        exec_counts=eff_counts,
+        is_loop_map=is_loop_map,
+        budgets=budgets,
+        reserved=reserved,
+        base_comp=base_comp,
+        split_compute_bytes=split_comp,
+        loop_compute_factor=loop_fac,
+        loop_core_compute_bytes=loop_core_comp,
+        kv_follows_owner=kv_follows_owner,
+        unique_weight_total=unique_weight_total,
+        total_kv=total_kv,
+        naive=naive,
+    )
+
+
+def plan_physical_block_split(
+    blocks: Sequence[PhysicalBlockSpec],
+    gpu_vram_budgets_bytes: Sequence[int],
+    *,
+    execution_order: Optional[Sequence[str]] = None,
+    reserved_bytes_per_gpu: Optional[Sequence[int]] = None,
+    kv_follows_owner: bool = True,
+    contiguous: bool = True,
+    strict: bool = False,
+    exec_counts: Optional[Union[Sequence[int], Mapping[str, int]]] = None,
+    base_compute_bytes: Union[int, Sequence[int]] = 0,
+    split_compute_bytes: int = 0,
+    loop_compute_factor: float = 1.0,
+    loop_core_compute_bytes: int = 0,
+    minimize_crossings: bool = False,
+) -> PhysicalBlockSplitPlan:
+    """Split physical weight blocks across homogeneous or heterogeneous GPUs.
+
+    Deduplicates looped / weight-tied layers by ``block_id`` so each physical
+    weight block is placed on *exactly one* GPU (``weight_bytes`` counted once),
+    while dynamic KV / recurrence state is charged per logical execution
+    (``exec_count * kv_bytes_per_exec``) when ``kv_follows_owner=True``.
+
+    All PR #4 positional and keyword arguments preserve exact backward
+    compatibility when ``exec_counts`` and dynamic compute-buffer parameters
+    are left at their defaults (``None`` / ``0`` / ``1.0``).
+
+    Parameters
+    ----------
+    blocks:
+        Unique physical block definitions.
+    gpu_vram_budgets_bytes:
+        Per-GPU total VRAM budget in bytes (homogeneous or heterogeneous).
+    execution_order:
+        Unrolled logical sequence of ``block_id``s (for example,
+        ``prelude + core * T + coda`` for a ``T``-iteration looped model), or
+        a unique physical ordering combined with ``exec_counts``. Defaults to
+        ``[b.block_id for b in blocks]`` expanded by ``exec_counts`` /
+        ``PhysicalBlockSpec.exec_count``.
+    reserved_bytes_per_gpu:
+        Optional fixed per-GPU overhead (embeddings, ``lm_head``, CUDA context,
+        static workspaces). Defaults to zeros.
+    kv_follows_owner:
+        When ``True`` (default), each execution of a tied block stores its
+        separate KV cache state on the GPU owning that physical weight block.
+    contiguous:
+        When ``True`` (default), finds the globally optimal contiguous partition
+        of unique blocks (in first-appearance order) via exact two-pass
+        ``O(G * N^2)`` DP. When ``False``, uses deterministic min-utilization
+        LPT bin packing (accounting for dynamic split-compute buffers) for
+        tight heterogeneous fits.
+    strict:
+        When ``True``, raises ``ValueError`` if the resulting split exceeds any
+        GPU's VRAM budget.
+    exec_counts:
+        Optional per-block execution multiplicities (``int >= 1``; ``0`` is
+        rejected), either as a sequence aligned with ``blocks`` or a mapping
+        ``{block_id: count}``. Contiguous runs with ``count == L > 1`` generate
+        exact loop-core forward (``L``) and loopback (``L - 1``) crossings so a
+        single cut inside an ``L``-pass loop charges ``2 * L - 1`` crossings.
+    base_compute_bytes:
+        Per-GPU dynamic compute workspace charged to each GPU hosting at least
+        one block (scalar ``int`` or length-``num_gpus`` sequence). Default ``0``.
+    split_compute_bytes:
+        Dynamic compute-buffer bytes charged per cross-GPU execution boundary
+        incident to a GPU (``boundary_splits`` counts incoming + outgoing edges
+        along ``execution_order``). Default ``0``.
+    loop_compute_factor:
+        Positive amplification factor applied to ``spec.compute_bytes`` for
+        loop-core blocks (``spec.is_loop_core`` or ``exec_count > 1``).
+        Default ``1.0``.
+    loop_core_compute_bytes:
+        Optional fixed compute-buffer surcharge charged to any GPU hosting at
+        least one loop-core block. Default ``0``.
+    minimize_crossings:
+        When ``False`` (default), ranks contiguous partitions by
+        ``(any_overflow, max_utilization, weighted_crossings, max_used_bytes)``
+        using an exact two-pass DP (avoiding bottleneck-tie suboptimality).
+        When ``True``, ranks by
+        ``(any_overflow, weighted_crossings, max_utilization, max_used_bytes)``
+        so loop cores stay unbroken whenever a feasible split exists.
+    """
+    if not gpu_vram_budgets_bytes:
+        raise ValueError("gpu_vram_budgets_bytes must be non-empty")
+    budgets = tuple(int(b) for b in gpu_vram_budgets_bytes)
+    if any(b <= 0 for b in budgets):
+        raise ValueError(f"All GPU budgets must be > 0, got {budgets!r}")
+    num_gpus = len(budgets)
+
+    if reserved_bytes_per_gpu is None:
+        reserved = tuple(0 for _ in range(num_gpus))
+    else:
+        reserved = tuple(int(r) for r in reserved_bytes_per_gpu)
+        if len(reserved) != num_gpus:
+            raise ValueError(
+                f"reserved_bytes_per_gpu length ({len(reserved)}) != num_gpus ({num_gpus})"
+            )
+        if any(r < 0 for r in reserved):
+            raise ValueError(f"All reserved bytes must be >= 0, got {reserved!r}")
+
+    base_comp = _resolve_base_compute(base_compute_bytes, num_gpus)
+    split_comp = _check_strict_int("split_compute_bytes", split_compute_bytes, min_value=0)
+    loop_core_comp = _check_strict_int(
+        "loop_core_compute_bytes", loop_core_compute_bytes, min_value=0
+    )
+    loop_fac = _check_positive_finite("loop_compute_factor", loop_compute_factor)
+
+    spec_map: Dict[str, PhysicalBlockSpec] = {}
+    for spec in blocks:
+        if spec.block_id in spec_map:
+            raise ValueError(f"Duplicate PhysicalBlockSpec block_id={spec.block_id!r}")
+        spec_map[spec.block_id] = spec
+
+    exec_order, eff_counts = _resolve_exec_order_and_counts(
+        blocks, spec_map, execution_order, exec_counts
+    )
+
+    # First-appearance order of unique blocks executed, followed by any unexecuted blocks.
+    ordered_ids: List[str] = []
+    seen_order: Set[str] = set()
+    for bid in exec_order:
+        if bid not in seen_order:
+            seen_order.add(bid)
+            ordered_ids.append(bid)
+    for b in blocks:
+        if b.block_id not in seen_order:
+            seen_order.add(b.block_id)
+            ordered_ids.append(b.block_id)
+
+    n_blocks = len(ordered_ids)
+    is_loop_arr = [
+        (spec_map[bid].is_loop_core or eff_counts[bid] > 1) for bid in ordered_ids
+    ]
+    is_loop_map = {bid: is_loop_arr[i] for i, bid in enumerate(ordered_ids)}
+    w_arr = [spec_map[bid].weight_bytes for bid in ordered_ids]
+    kv_arr = [
+        (eff_counts[bid] * spec_map[bid].kv_bytes_per_exec) if kv_follows_owner else 0
+        for bid in ordered_ids
+    ]
+    act_arr = [spec_map[bid].activation_bytes for bid in ordered_ids]
+    comp_arr = [spec_map[bid].compute_bytes for bid in ordered_ids]
+    unique_weight_total = sum(w_arr)
+    total_kv = sum(kv_arr)
+
+    naive = _compute_naive_logical_baseline(
+        spec_map,
+        exec_order,
+        budgets,
+        reserved,
+        unique_weight_total,
+        is_loop_map=is_loop_map,
+        base_compute=base_comp,
+        split_compute_bytes=split_comp,
+        loop_compute_factor=loop_fac,
+        loop_core_compute_bytes=loop_core_comp,
+    )
+
+    id_to_pos = {bid: idx for idx, bid in enumerate(ordered_ids)}
+    edge_counts: Dict[Tuple[int, int], int] = {}
+    node_deg = [0] * n_blocks
+    total_edges = 0
+    for a_id, b_id in zip(exec_order, exec_order[1:]):
+        if a_id == b_id:
+            continue
+        u, v = id_to_pos[a_id], id_to_pos[b_id]
+        if u > v:
+            u, v = v, u
+        edge_counts[(u, v)] = edge_counts.get((u, v), 0) + 1
+        node_deg[u] += 1
+        node_deg[v] += 1
+        total_edges += 1
+
+    gpu_blocks: List[List[str]]
+    if n_blocks == 0:
+        gpu_blocks = [[] for _ in range(num_gpus)]
+    elif num_gpus == 1:
+        gpu_blocks = [list(ordered_ids)]
+    elif contiguous:
+        # Prefix sums for O(1) slice weight, KV, degree, and compute lookups.
+        pw = [0] * (n_blocks + 1)
+        pk = [0] * (n_blocks + 1)
+        pdeg = [0] * (n_blocks + 1)
+        pnl_c = [0] * (n_blocks + 1)
+        plp_c = [0] * (n_blocks + 1)
+        ploop = [0] * (n_blocks + 1)
+        for i in range(n_blocks):
+            pw[i + 1] = pw[i] + w_arr[i]
+            pk[i + 1] = pk[i] + kv_arr[i]
+            pdeg[i + 1] = pdeg[i] + node_deg[i]
+            pnl_c[i + 1] = pnl_c[i] + (0 if is_loop_arr[i] else comp_arr[i])
+            plp_c[i + 1] = plp_c[i] + (comp_arr[i] if is_loop_arr[i] else 0)
+            ploop[i + 1] = ploop[i] + (1 if is_loop_arr[i] else 0)
+
+        # Precompute range max activation bytes: max_act[i][j] for slice [i, j).
+        max_act = [[0] * (n_blocks + 1) for _ in range(n_blocks + 1)]
+        for i in range(n_blocks):
+            cur = 0
+            row = max_act[i]
+            for j in range(i + 1, n_blocks + 1):
+                if act_arr[j - 1] > cur:
+                    cur = act_arr[j - 1]
+                row[j] = cur
+
+        # Edges with BOTH endpoints inside slice [lo, hi) are kept local (saved).
+        # Incident cross-GPU boundaries for [lo, hi) equal
+        # (pdeg[hi] - pdeg[lo]) - 2 * saved_in_slice[lo][hi], independent of how
+        # other GPUs partition [0, n_blocks) \ [lo, hi).
+        saved_in_slice = [[0] * (n_blocks + 1) for _ in range(n_blocks + 1)]
+        for (a, b), cnt in edge_counts.items():
+            for lo in range(0, a + 1):
+                row = saved_in_slice[lo]
+                for hi in range(b + 1, n_blocks + 1):
+                    row[hi] += cnt
+
+        def _slice_cost(g_idx: int, lo: int, hi: int) -> Tuple[int, float, int]:
+            active = hi > lo
+            wb = pw[hi] - pw[lo]
+            kv = pk[hi] - pk[lo]
+            act = max_act[lo][hi] if active else 0
+            n_bound = (pdeg[hi] - pdeg[lo]) - 2 * saved_in_slice[lo][hi] if active else 0
+            comp = _gpu_compute_bytes(
+                active=active,
+                base_comp=base_comp[g_idx],
+                split_comp=split_comp,
+                n_boundaries=n_bound,
+                raw_nonloop_comp=pnl_c[hi] - pnl_c[lo],
+                raw_loop_comp=plp_c[hi] - plp_c[lo],
+                loop_compute_factor=loop_fac,
+                has_loop_block=(ploop[hi] - ploop[lo]) > 0,
+                loop_core_compute_bytes=loop_core_comp,
+            )
+            used = reserved[g_idx] + wb + kv + act + comp
+            ovf = 1 if used > budgets[g_idx] else 0
+            util = used / float(budgets[g_idx])
+            return (ovf, util, used)
+
+        # Precompute per-GPU slice costs once to keep DP inner loops tight.
+        slice_ovf = [[[0] * (n_blocks + 1) for _ in range(n_blocks + 1)] for _ in range(num_gpus)]
+        slice_util = [[[0.0] * (n_blocks + 1) for _ in range(n_blocks + 1)] for _ in range(num_gpus)]
+        slice_used = [[[0] * (n_blocks + 1) for _ in range(n_blocks + 1)] for _ in range(num_gpus)]
+        for r in range(num_gpus):
+            so, su, sd = slice_ovf[r], slice_util[r], slice_used[r]
+            for i in range(n_blocks + 1):
+                so_i, su_i, sd_i = so[i], su[i], sd[i]
+                for j in range(i, n_blocks + 1):
+                    ov, ut, us = _slice_cost(r, i, j)
+                    so_i[j] = ov
+                    su_i[j] = ut
+                    sd_i[j] = us
+
+        if minimize_crossings:
+            # Primary: (ovf, weighted_crossings) — both monotonic, crossings strictly additive.
+            # Secondary: (round(max_util, 12), max_util, max_used, splits).
+            inf_mc = (2, 1 << 60, float("inf"), float("inf"), 1 << 62, ())
+            dp_mc: List[List[Tuple[int, int, float, float, int, Tuple[int, ...]]]] = [
+                [inf_mc] * (n_blocks + 1) for _ in range(num_gpus + 1)
+            ]
+            for j in range(n_blocks + 1):
+                ov = slice_ovf[0][0][j]
+                ut = slice_util[0][0][j]
+                us = slice_used[0][0][j]
+                cut = total_edges - saved_in_slice[0][j]
+                dp_mc[1][j] = (ov, cut, round(ut, 12), ut, us, (j,))
+            for g in range(2, num_gpus + 1):
+                prev_mc = dp_mc[g - 1]
+                cur_mc = dp_mc[g]
+                so, su, sd = slice_ovf[g - 1], slice_util[g - 1], slice_used[g - 1]
+                for j in range(n_blocks + 1):
+                    best_mc = inf_mc
+                    for i in range(j + 1):
+                        p_ovf, p_cut, _p_ur, p_u, p_used, p_sp = prev_mc[i]
+                        if p_ovf == 2:
+                            continue
+                        c_ovf = 1 if (p_ovf or so[i][j]) else 0
+                        c_cut = p_cut - saved_in_slice[i][j]
+                        s_u = su[i][j]
+                        c_u = p_u if p_u >= s_u else s_u
+                        s_used = sd[i][j]
+                        c_used = p_used if p_used >= s_used else s_used
+                        cand_mc = (c_ovf, c_cut, round(c_u, 12), c_u, c_used, p_sp + (j,))
+                        if cand_mc < best_mc:
+                            best_mc = cand_mc
+                    cur_mc[j] = best_mc
+            splits = dp_mc[num_gpus][n_blocks][5]
+        else:
+            # Exact two-pass DP for (ovf, round(max_util, 12), max_util, weighted_crossings, max_used, splits).
+            # Pass 1 finds the globally optimal bottleneck (opt_ovf, opt_ur, opt_u).
+            inf_u = (2, float("inf"), float("inf"))
+            dp_u: List[List[Tuple[int, float, float]]] = [
+                [inf_u] * (n_blocks + 1) for _ in range(num_gpus + 1)
+            ]
+            for j in range(n_blocks + 1):
+                ov = slice_ovf[0][0][j]
+                ut = slice_util[0][0][j]
+                dp_u[1][j] = (ov, round(ut, 12), ut)
+            for g in range(2, num_gpus + 1):
+                prev_u = dp_u[g - 1]
+                cur_u = dp_u[g]
+                so, su = slice_ovf[g - 1], slice_util[g - 1]
+                for j in range(n_blocks + 1):
+                    best_u = inf_u
+                    for i in range(j + 1):
+                        p_ovf, _p_ur, p_u = prev_u[i]
+                        if p_ovf == 2:
+                            continue
+                        c_ovf = 1 if (p_ovf or so[i][j]) else 0
+                        s_u = su[i][j]
+                        c_u = p_u if p_u >= s_u else s_u
+                        cand_u = (c_ovf, round(c_u, 12), c_u)
+                        if cand_u < best_u:
+                            best_u = cand_u
+                    cur_u[j] = best_u
+            opt_ovf, opt_ur, opt_u = dp_u[num_gpus][n_blocks]
+
+            # Pass 2 minimizes strictly additive weighted_crossings over ALL slices
+            # satisfying ovf <= opt_ovf and (round(u, 12), u) <= (opt_ur, opt_u).
+            # (Prevents suboptimality when a heavier later GPU ties max_util.)
+            inf_p2 = (1 << 60, 1 << 62, ())
+            dp_p2: List[List[Tuple[int, int, Tuple[int, ...]]]] = [
+                [inf_p2] * (n_blocks + 1) for _ in range(num_gpus + 1)
+            ]
+            for j in range(n_blocks + 1):
+                ov = slice_ovf[0][0][j]
+                ut = slice_util[0][0][j]
+                if ov <= opt_ovf and (round(ut, 12), ut) <= (opt_ur, opt_u):
+                    dp_p2[1][j] = (total_edges - saved_in_slice[0][j], slice_used[0][0][j], (j,))
+            for g in range(2, num_gpus + 1):
+                prev_p2 = dp_p2[g - 1]
+                cur_p2 = dp_p2[g]
+                so, su, sd = slice_ovf[g - 1], slice_util[g - 1], slice_used[g - 1]
+                for j in range(n_blocks + 1):
+                    best_p2 = inf_p2
+                    for i in range(j + 1):
+                        p_cut, p_used, p_sp = prev_p2[i]
+                        if p_cut >= (1 << 60):
+                            continue
+                        if so[i][j] > opt_ovf:
+                            continue
+                        ut = su[i][j]
+                        if (round(ut, 12), ut) > (opt_ur, opt_u):
+                            continue
+                        c_cut = p_cut - saved_in_slice[i][j]
+                        s_used = sd[i][j]
+                        c_used = p_used if p_used >= s_used else s_used
+                        cand_p2 = (c_cut, c_used, p_sp + (j,))
+                        if cand_p2 < best_p2:
+                            best_p2 = cand_p2
+                    cur_p2[j] = best_p2
+            splits = dp_p2[num_gpus][n_blocks][2]
+
+        gpu_blocks = []
+        lo = 0
+        for hi in splits:
+            gpu_blocks.append(ordered_ids[lo:hi])
+            lo = hi
+    else:
+        # Non-contiguous deterministic LPT bin packing minimizing post-placement utilization
+        # (including dynamic split-compute overhead when enabled).
+        adj_w: List[Dict[int, int]] = [{} for _ in range(n_blocks)]
+        for (u, v), cnt in edge_counts.items():
+            adj_w[u][v] = cnt
+            adj_w[v][u] = cnt
+
+        gpu_blocks = [[] for _ in range(num_gpus)]
+        gpu_pos_sets: List[Set[int]] = [set() for _ in range(num_gpus)]
+        g_w = [0] * num_gpus
+        g_kv = [0] * num_gpus
+        g_act = [0] * num_gpus
+        g_deg = [0] * num_gpus
+        g_int = [0] * num_gpus
+        g_nl_c = [0] * num_gpus
+        g_lp_c = [0] * num_gpus
+        g_has_lp = [False] * num_gpus
+
+        items = sorted(
+            range(n_blocks),
+            key=lambda i: (-(w_arr[i] + kv_arr[i]), -act_arr[i], i),
+        )
+        for idx in items:
+            idx_adj = adj_w[idx]
+            idx_lp = is_loop_arr[idx]
+            idx_c = comp_arr[idx]
+
+            def _place_key(r: int) -> Tuple[int, float, int, int]:
+                add_int = sum(w for nb, w in idx_adj.items() if nb in gpu_pos_sets[r])
+                new_bound = (g_deg[r] + node_deg[idx]) - 2 * (g_int[r] + add_int)
+                new_comp = _gpu_compute_bytes(
+                    active=True,
+                    base_comp=base_comp[r],
+                    split_comp=split_comp,
+                    n_boundaries=new_bound,
+                    raw_nonloop_comp=g_nl_c[r] + (0 if idx_lp else idx_c),
+                    raw_loop_comp=g_lp_c[r] + (idx_c if idx_lp else 0),
+                    loop_compute_factor=loop_fac,
+                    has_loop_block=g_has_lp[r] or idx_lp,
+                    loop_core_compute_bytes=loop_core_comp,
+                )
+                new_used = (
+                    reserved[r]
+                    + g_w[r]
+                    + w_arr[idx]
+                    + g_kv[r]
+                    + kv_arr[idx]
+                    + max(g_act[r], act_arr[idx])
+                    + new_comp
+                )
+                ovf = 1 if new_used > budgets[r] else 0
+                return (ovf, new_used / float(budgets[r]), new_used, r)
+
+            tgt = min(range(num_gpus), key=_place_key)
+            add_int_t = sum(w for nb, w in idx_adj.items() if nb in gpu_pos_sets[tgt])
+            gpu_blocks[tgt].append(ordered_ids[idx])
+            gpu_pos_sets[tgt].add(idx)
+            g_w[tgt] += w_arr[idx]
+            g_kv[tgt] += kv_arr[idx]
+            if act_arr[idx] > g_act[tgt]:
+                g_act[tgt] = act_arr[idx]
+            g_deg[tgt] += node_deg[idx]
+            g_int[tgt] += add_int_t
+            if idx_lp:
+                g_lp_c[tgt] += idx_c
+                g_has_lp[tgt] = True
+            else:
+                g_nl_c[tgt] += idx_c
+
+        # Keep each GPU's block list in canonical first-appearance order.
+        for bl in gpu_blocks:
+            bl.sort(key=lambda bid: id_to_pos[bid])
+
+    plan = _assemble_split_plan(
+        ordered_ids=ordered_ids,
+        gpu_blocks=gpu_blocks,
+        spec_map=spec_map,
+        exec_order=exec_order,
+        exec_counts=eff_counts,
+        is_loop_map=is_loop_map,
+        budgets=budgets,
+        reserved=reserved,
+        base_comp=base_comp,
+        split_compute_bytes=split_comp,
+        loop_compute_factor=loop_fac,
+        loop_core_compute_bytes=loop_core_comp,
+        kv_follows_owner=kv_follows_owner,
+        unique_weight_total=unique_weight_total,
+        total_kv=total_kv,
+        naive=naive,
+    )
+    if strict and not plan.fits:
         raise ValueError(
-            f"Physical block split overflows GPU(s) {overflow_gpus}: "
-            f"used={[a.total_used_bytes for a in assignments]} vs budgets={list(budgets)}"
+            f"Physical block split overflows GPU(s) {plan.overflow_gpus}: "
+            f"used={[a.total_used_bytes for a in plan.assignments]} vs budgets={list(budgets)}"
+        )
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Clean-Room Hybrid GPU + CPU Expert Offload Planner
+# ---------------------------------------------------------------------------
+
+VALID_OFFLOAD_MODES: Tuple[str, ...] = ("cpu_compute", "pcie_stream")
+VALID_BOUNDARY_MODELS: Tuple[str, ...] = ("per_layer_expert", "contiguous_fused")
+DEFAULT_DDR4_STREAM_GBPS = 30.81  # Physical non-SMT Dual-Xeon DDR4 reference
+
+
+@dataclass(frozen=True)
+class HybridLayerSpec:
+    """Physical transformer/MoE layer split into always-resident GPU weights
+    (``weight_bytes``: attention, norms, router, shared expert) and offloadable
+    routed-expert weights (``expert_bytes``; ``0`` for dense layers).
+
+    Total physical layer weight footprint is ``weight_bytes + expert_bytes``.
+    """
+
+    layer_id: str
+    weight_bytes: int
+    expert_bytes: int
+    exec_count: int = 1
+    hit_mass: float = 1.0
+    is_loop_core: bool = False
+    kv_bytes_per_exec: int = 0
+    active_expert_bytes: Optional[int] = None
+    compute_bytes: int = 0
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.layer_id:
+            raise ValueError("layer_id must be a non-empty string")
+        _check_strict_int("weight_bytes", self.weight_bytes, min_value=0)
+        _check_strict_int("expert_bytes", self.expert_bytes, min_value=0)
+        _check_strict_int("exec_count", self.exec_count, min_value=1)
+        _check_nonneg_finite("hit_mass", self.hit_mass)
+        _check_strict_int("kv_bytes_per_exec", self.kv_bytes_per_exec, min_value=0)
+        if self.active_expert_bytes is not None:
+            _check_strict_int(
+                "active_expert_bytes", self.active_expert_bytes, min_value=0
+            )
+        _check_strict_int("compute_bytes", self.compute_bytes, min_value=0)
+
+    @property
+    def total_weight_bytes(self) -> int:
+        return self.weight_bytes + self.expert_bytes
+
+    @property
+    def effective_active_bytes(self) -> int:
+        return (
+            self.expert_bytes
+            if self.active_expert_bytes is None
+            else self.active_expert_bytes
+        )
+
+    @property
+    def gpu_benefit(self) -> float:
+        """Weighted residency value ``exec_count * hit_mass``."""
+        return float(self.exec_count) * float(self.hit_mass)
+
+    @property
+    def benefit_per_byte(self) -> float:
+        """Density ``(exec_count * hit_mass) / expert_bytes`` for greedy ranking."""
+        if self.expert_bytes == 0:
+            return float("inf")
+        return self.gpu_benefit / float(self.expert_bytes)
+
+
+@dataclass(frozen=True)
+class OffloadLatencyProfile:
+    """PCIe / host-DDR4 latency and split-boundary compute-buffer model."""
+
+    name: str = "pcie_gen3_x8_ddr4_30p8"
+    pcie_h2d_gbps: float = DEFAULT_PCIE_GEN3_X8_GBPS
+    pcie_d2h_gbps: float = DEFAULT_PCIE_GEN3_X8_GBPS
+    ddr4_stream_gbps: float = DEFAULT_DDR4_STREAM_GBPS
+    activation_bytes_per_boundary: int = 8192
+    boundary_sync_us: float = 15.0
+    split_compute_bytes: int = 0
+    offload_mode: str = "cpu_compute"
+
+    def __post_init__(self) -> None:
+        _check_positive_finite("pcie_h2d_gbps", self.pcie_h2d_gbps)
+        _check_positive_finite("pcie_d2h_gbps", self.pcie_d2h_gbps)
+        _check_positive_finite("ddr4_stream_gbps", self.ddr4_stream_gbps)
+        _check_strict_int(
+            "activation_bytes_per_boundary",
+            self.activation_bytes_per_boundary,
+            min_value=0,
+        )
+        _check_nonneg_finite("boundary_sync_us", self.boundary_sync_us)
+        _check_strict_int(
+            "split_compute_bytes", self.split_compute_bytes, min_value=0
+        )
+        if self.offload_mode not in VALID_OFFLOAD_MODES:
+            raise ValueError(
+                f"Unsupported offload_mode={self.offload_mode!r}; "
+                f"expected one of {VALID_OFFLOAD_MODES}"
+            )
+
+
+DEFAULT_OFFLOAD_PROFILE_X8 = OffloadLatencyProfile(
+    name="pcie_gen3_x8_ddr4_30p8",
+    pcie_h2d_gbps=DEFAULT_PCIE_GEN3_X8_GBPS,
+    pcie_d2h_gbps=DEFAULT_PCIE_GEN3_X8_GBPS,
+    ddr4_stream_gbps=DEFAULT_DDR4_STREAM_GBPS,
+)
+DEFAULT_OFFLOAD_PROFILE_X16 = OffloadLatencyProfile(
+    name="pcie_gen3_x16_ddr4_30p8",
+    pcie_h2d_gbps=DEFAULT_PCIE_GEN3_X16_GBPS,
+    pcie_d2h_gbps=DEFAULT_PCIE_GEN3_X16_GBPS,
+    ddr4_stream_gbps=DEFAULT_DDR4_STREAM_GBPS,
+)
+
+
+@dataclass(frozen=True)
+class HybridLayerDecision:
+    """Placement decision for one physical layer's routed experts."""
+
+    layer_id: str
+    experts_on_gpu: bool
+    exec_count: int
+    is_loop_core: bool
+    weight_bytes: int
+    expert_bytes: int
+    kv_bytes: int
+    gpu_bytes: int
+    cpu_bytes: int
+    benefit: float
+    benefit_per_byte: float
+    boundary_crossings: int
+
+
+@dataclass(frozen=True)
+class HybridOffloadBaseline:
+    """Memory, split-boundary, benefit, and latency summary for one offload mask."""
+
+    name: str
+    gpu_expert_layer_ids: Tuple[str, ...]
+    cpu_expert_layer_ids: Tuple[str, ...]
+    gpu_weight_bytes: int
+    gpu_expert_bytes: int
+    cpu_expert_bytes: int
+    kv_bytes: int
+    compute_bytes: int
+    reserved_bytes: int
+    total_gpu_bytes: int
+    budget_bytes: int
+    headroom_bytes: int
+    fits: bool
+    boundary_crossings: int
+    loop_core_crossings: int
+    loop_core_layers_on_gpu: int
+    loop_core_layers_total: int
+    gpu_benefit: float
+    cpu_benefit: float
+    total_benefit: float
+    gpu_benefit_fraction: float
+    estimated_offload_latency_us: float
+
+
+@dataclass(frozen=True)
+class HybridOffloadPlan:
+    """Full hybrid GPU+CPU expert offload plan with exact DP & comparison baselines."""
+
+    strategy: str
+    boundary_model: str
+    is_exact: bool
+    gpu_vram_budgets_bytes: Tuple[int, ...]
+    total_budget_bytes: int
+    decisions: Tuple[HybridLayerDecision, ...]
+    gpu_expert_layer_ids: Tuple[str, ...]
+    cpu_expert_layer_ids: Tuple[str, ...]
+    gpu_weight_bytes: int
+    gpu_expert_bytes: int
+    cpu_expert_bytes: int
+    kv_bytes: int
+    compute_bytes: int
+    reserved_bytes: int
+    total_gpu_bytes: int
+    headroom_bytes: int
+    fits: bool
+    boundary_crossings: int
+    loop_core_crossings: int
+    loop_core_layers_on_gpu: int
+    loop_core_layers_total: int
+    gpu_benefit: float
+    cpu_benefit: float
+    total_benefit: float
+    gpu_benefit_fraction: float
+    estimated_offload_latency_us: float
+    greedy_baseline: HybridOffloadBaseline
+    all_cpu_baseline: HybridOffloadBaseline
+    all_gpu_baseline: HybridOffloadBaseline
+    gpu_split_plan: Optional[PhysicalBlockSplitPlan] = None
+
+    @property
+    def benefit_gain_vs_greedy(self) -> float:
+        return self.gpu_benefit - self.greedy_baseline.gpu_benefit
+
+    @property
+    def crossings_saved_vs_all_cpu(self) -> int:
+        return self.all_cpu_baseline.boundary_crossings - self.boundary_crossings
+
+    @property
+    def compute_bytes_saved_vs_all_cpu(self) -> int:
+        return self.all_cpu_baseline.compute_bytes - self.compute_bytes
+
+
+def _score_hybrid_mask(
+    *,
+    name: str,
+    on_gpu_mask: int,
+    layers: Sequence[HybridLayerSpec],
+    exec_order_idx: Sequence[int],
+    is_loop_arr: Sequence[bool],
+    total_budget: int,
+    total_reserved: int,
+    total_base_compute: int,
+    split_compute_bytes: int,
+    loop_compute_factor: float,
+    profile: OffloadLatencyProfile,
+    boundary_model: str,
+) -> Tuple[HybridOffloadBaseline, Tuple[HybridLayerDecision, ...]]:
+    n = len(layers)
+    eff_on_gpu = [
+        (layers[i].expert_bytes == 0) or bool((on_gpu_mask >> i) & 1) for i in range(n)
+    ]
+
+    # Count GPU<->CPU boundary crossings and per-layer attribution.
+    per_layer_cross = [0] * n
+    total_cross = 0
+    loop_cross = 0
+    if boundary_model == "per_layer_expert":
+        for i, lyr in enumerate(layers):
+            if lyr.expert_bytes > 0 and not eff_on_gpu[i]:
+                c = 2 * lyr.exec_count
+                per_layer_cross[i] = c
+                total_cross += c
+                if is_loop_arr[i]:
+                    loop_cross += c
+    else:
+        # contiguous_fused: graph enters from GPU (embeddings) and exits to GPU (lm_head).
+        prev_gpu = True
+        prev_idx: Optional[int] = None
+        for idx in exec_order_idx:
+            cur_gpu = eff_on_gpu[idx]
+            if cur_gpu != prev_gpu:
+                total_cross += 1
+                if not cur_gpu:
+                    per_layer_cross[idx] += 1
+                    if is_loop_arr[idx]:
+                        loop_cross += 1
+                elif prev_idx is not None:
+                    per_layer_cross[prev_idx] += 1
+                    if is_loop_arr[prev_idx]:
+                        loop_cross += 1
+            prev_gpu = cur_gpu
+            prev_idx = idx
+        if not prev_gpu and prev_idx is not None:
+            total_cross += 1
+            per_layer_cross[prev_idx] += 1
+            if is_loop_arr[prev_idx]:
+                loop_cross += 1
+
+    gpu_base_w = 0
+    gpu_exp_w = 0
+    cpu_exp_w = 0
+    kv_tot = 0
+    raw_nl_c = 0
+    raw_lp_c = 0
+    gpu_ben = 0.0
+    cpu_ben = 0.0
+    gpu_ids: List[str] = []
+    cpu_ids: List[str] = []
+    decisions: List[HybridLayerDecision] = []
+    loop_total = 0
+    loop_on_gpu = 0
+    active_offload_bytes_per_tok = 0
+
+    for i, lyr in enumerate(layers):
+        kv_i = lyr.exec_count * lyr.kv_bytes_per_exec
+        kv_tot += kv_i
+        gpu_base_w += lyr.weight_bytes
+        if is_loop_arr[i]:
+            raw_lp_c += lyr.compute_bytes
+            if lyr.expert_bytes > 0:
+                loop_total += 1
+                if eff_on_gpu[i]:
+                    loop_on_gpu += 1
+        else:
+            raw_nl_c += lyr.compute_bytes
+
+        ben_i = lyr.gpu_benefit
+        if eff_on_gpu[i]:
+            gpu_exp_w += lyr.expert_bytes
+            gpu_ben += ben_i
+            if lyr.expert_bytes > 0:
+                gpu_ids.append(lyr.layer_id)
+            g_b = lyr.weight_bytes + lyr.expert_bytes + kv_i
+            c_b = 0
+        else:
+            cpu_exp_w += lyr.expert_bytes
+            cpu_ben += ben_i
+            cpu_ids.append(lyr.layer_id)
+            g_b = lyr.weight_bytes + kv_i
+            c_b = lyr.expert_bytes
+            active_offload_bytes_per_tok += lyr.exec_count * lyr.effective_active_bytes
+
+        decisions.append(
+            HybridLayerDecision(
+                layer_id=lyr.layer_id,
+                experts_on_gpu=eff_on_gpu[i],
+                exec_count=lyr.exec_count,
+                is_loop_core=is_loop_arr[i],
+                weight_bytes=lyr.weight_bytes,
+                expert_bytes=lyr.expert_bytes,
+                kv_bytes=kv_i,
+                gpu_bytes=g_b,
+                cpu_bytes=c_b,
+                benefit=ben_i,
+                benefit_per_byte=lyr.benefit_per_byte,
+                boundary_crossings=per_layer_cross[i],
+            )
+        )
+
+    comp = _gpu_compute_bytes(
+        active=True,
+        base_comp=total_base_compute,
+        split_comp=split_compute_bytes,
+        n_boundaries=total_cross,
+        raw_nonloop_comp=raw_nl_c,
+        raw_loop_comp=raw_lp_c,
+        loop_compute_factor=loop_compute_factor,
+        has_loop_block=any(is_loop_arr),
+        loop_core_compute_bytes=0,
+    )
+    total_gpu = total_reserved + gpu_base_w + gpu_exp_w + kv_tot + comp
+    headroom = total_budget - total_gpu
+    tot_ben = gpu_ben + cpu_ben
+    frac = (gpu_ben / tot_ben) if tot_ben > 0.0 else 1.0
+
+    # Per-token offload latency estimate (microseconds, SI decimal GB/s).
+    n_pairs = total_cross // 2
+    if profile.offload_mode == "cpu_compute":
+        act_b = profile.activation_bytes_per_boundary
+        d2h_us = n_pairs * (act_b / (profile.pcie_d2h_gbps * 1e3))
+        h2d_us = n_pairs * (act_b / (profile.pcie_h2d_gbps * 1e3))
+        ddr_us = active_offload_bytes_per_tok / (profile.ddr4_stream_gbps * 1e3)
+        sync_us = total_cross * profile.boundary_sync_us
+        lat_us = d2h_us + h2d_us + ddr_us + sync_us
+    else:
+        h2d_w_us = active_offload_bytes_per_tok / (profile.pcie_h2d_gbps * 1e3)
+        sync_us = total_cross * profile.boundary_sync_us
+        lat_us = h2d_w_us + sync_us
+
+    baseline = HybridOffloadBaseline(
+        name=name,
+        gpu_expert_layer_ids=tuple(gpu_ids),
+        cpu_expert_layer_ids=tuple(cpu_ids),
+        gpu_weight_bytes=gpu_base_w,
+        gpu_expert_bytes=gpu_exp_w,
+        cpu_expert_bytes=cpu_exp_w,
+        kv_bytes=kv_tot,
+        compute_bytes=comp,
+        reserved_bytes=total_reserved,
+        total_gpu_bytes=total_gpu,
+        budget_bytes=total_budget,
+        headroom_bytes=headroom,
+        fits=(headroom >= 0),
+        boundary_crossings=total_cross,
+        loop_core_crossings=loop_cross,
+        loop_core_layers_on_gpu=loop_on_gpu,
+        loop_core_layers_total=loop_total,
+        gpu_benefit=gpu_ben,
+        cpu_benefit=cpu_ben,
+        total_benefit=tot_ben,
+        gpu_benefit_fraction=frac,
+        estimated_offload_latency_us=lat_us,
+    )
+    return baseline, tuple(decisions)
+
+
+def _prune_pareto_states(
+    states: List[Tuple[int, float, int, int]],
+    *,
+    rel_tol: float = 1e-12,
+) -> List[Tuple[int, float, int, int]]:
+    """Prune strictly dominated ``(cost, benefit, crossings, mask)`` states.
+
+    Uses relative floating-point tolerance ``rel_tol`` so both tiny and large
+    ``hit_mass`` scales preserve exact optimality without order-dependent noise.
+    """
+    if len(states) <= 1:
+        return states
+    states.sort(key=lambda s: (s[0], -s[1], s[2], s[3]))
+    pruned: List[Tuple[int, float, int, int]] = []
+    best_ben = -1.0
+    for st in states:
+        cost, ben, cross, _mask = st
+        tol = rel_tol * max(abs(ben), abs(best_ben)) if best_ben >= 0.0 else 0.0
+        if ben + tol < best_ben:
+            continue
+        if best_ben < 0.0 or ben > best_ben + tol:
+            best_ben = ben
+            pruned.append(st)
+            continue
+        # Within relative tolerance of best_ben: keep only if strictly fewer crossings
+        # than every prior state tied with ben (all prior states have cost <= st.cost).
+        dominated = False
+        for k in range(len(pruned) - 1, -1, -1):
+            p_cost, p_ben, p_cross, _p_mask = pruned[k]
+            ptol = rel_tol * max(abs(ben), abs(p_ben))
+            if p_ben + ptol < ben:
+                break
+            if p_cross < cross:
+                dominated = True
+                break
+            if p_cross == cross and (p_ben >= ben or p_cost <= cost):
+                dominated = True
+                break
+        if not dominated:
+            if ben > best_ben:
+                best_ben = ben
+            pruned.append(st)
+    return pruned
+
+
+def _solve_exact_knapsack_per_layer(
+    items: Sequence[Tuple[int, int, float, int]],
+    capacity: int,
+    base_crossings: int,
+    *,
+    max_states: int = 120_000,
+) -> Tuple[int, bool]:
+    """Exact sparse Pareto-frontier 0-1 knapsack over ``(layer_idx, cost, benefit, cross_delta)``.
+
+    Every item must have ``cost > 0``. Maximizes ``benefit``, then minimizes
+    ``crossings``, then minimizes ``cost``, then smallest bitmask. If the sparse
+    Pareto frontier exceeds ``max_states`` (adversarial unaligned byte sizes),
+    falls back cleanly to a conservative ceil-quantized DP (preserving strict
+    feasibility) and returns ``is_exact=False``.
+    """
+    if capacity <= 0 or not items:
+        return (0, True)
+
+    frontier: List[Tuple[int, float, int, int]] = [(0, 0.0, base_crossings, 0)]
+    for idx, cost, ben, cross_delta in items:
+        if cost > capacity:
+            continue
+        bit = 1 << idx
+        added = [
+            (c + cost, b + ben, cr + cross_delta, m | bit)
+            for (c, b, cr, m) in frontier
+            if c + cost <= capacity
+        ]
+        if not added:
+            continue
+        frontier = _prune_pareto_states(frontier + added)
+        if len(frontier) > max_states:
+            # Conservative ceil-bucket fallback (guaranteed feasible, marks is_exact=False).
+            buckets = 16_384
+            step = max(1, (capacity + buckets - 1) // buckets)
+            cap_q = capacity // step
+            # dp_b[w] = (benefit, -crossings, -exact_cost, -mask, exact_cost, mask)
+            dp_b: List[Optional[Tuple[float, int, int, int]]] = [None] * (cap_q + 1)
+            dp_b[0] = (0.0, base_crossings, 0, 0)
+            for i2, c2, b2, cd2 in items:
+                wq = (c2 + step - 1) // step
+                if wq > cap_q:
+                    continue
+                bit2 = 1 << i2
+                for w in range(cap_q, wq - 1, -1):
+                    prev = dp_b[w - wq]
+                    if prev is None:
+                        continue
+                    ec = prev[2] + c2
+                    if ec > capacity:
+                        continue
+                    nb = prev[0] + b2
+                    ncr = prev[1] + cd2
+                    nm = prev[3] | bit2
+                    cur = dp_b[w]
+                    if cur is None or (nb, -ncr, -ec, -nm) > (
+                        cur[0], -cur[1], -cur[2], -cur[3]
+                    ):
+                        dp_b[w] = (nb, ncr, ec, nm)
+            best_q = max(
+                (st for st in dp_b if st is not None),
+                key=lambda s: (round(s[0], 12), -s[1], -s[2], -s[3]),
+            )
+            return (best_q[3], False)
+
+    best = max(
+        frontier,
+        key=lambda s: (round(s[1], 12), -s[2], -s[0], -s[3]),
+    )
+    return (best[3], True)
+
+
+def _is_simple_loop_runs(counts: Sequence[int]) -> Optional[List[Tuple[int, int, int]]]:
+    """Return maximal contiguous runs ``[(lo, hi, count), ...]`` if adjacent
+    ``count > 1`` runs have uniform count (no nested/mixed adjacent loops)."""
+    runs: List[Tuple[int, int, int]] = []
+    n = len(counts)
+    i = 0
+    while i < n:
+        c = counts[i]
+        j = i + 1
+        while j < n and counts[j] == c:
+            j += 1
+        if c > 1 and runs and runs[-1][2] > 1:
+            return None
+        runs.append((i, j, c))
+        i = j
+    return runs
+
+
+def _solve_contiguous_fused_dp(
+    layers: Sequence[HybridLayerSpec],
+    exec_order_idx: Sequence[int],
+    is_loop_arr: Sequence[bool],
+    pinned_gpu: Sequence[bool],
+    total_budget: int,
+    fixed_vram: int,
+    split_compute_bytes: int,
+    *,
+    max_states: int = 80_000,
+) -> Tuple[int, bool, bool]:
+    """Exact DP for ``boundary_model='contiguous_fused'`` over sequential &
+    disjoint flat-loop runs. Returns ``(mask, fits, is_exact)``."""
+    n = len(layers)
+    counts = [lyr.exec_count for lyr in layers]
+    runs = _is_simple_loop_runs(counts)
+
+    if runs is None:
+        if n <= 16:
+            # Exact brute force for small non-flat loops.
+            best_key: Optional[Tuple[int, float, int, int, int]] = None
+            best_mask = 0
+            best_fits = False
+            min_cost_mask = 0
+            min_cost_val = 1 << 62
+            offloadable = [i for i in range(n) if layers[i].expert_bytes > 0 and not pinned_gpu[i]]
+            base_mask = sum((1 << i) for i in range(n) if layers[i].expert_bytes == 0 or pinned_gpu[i])
+            for sub in range(1 << len(offloadable)):
+                m = base_mask
+                exp_b = 0
+                ben = 0.0
+                for k, idx in enumerate(offloadable):
+                    if (sub >> k) & 1:
+                        m |= 1 << idx
+                for i in range(n):
+                    if (m >> i) & 1:
+                        exp_b += layers[i].expert_bytes
+                        ben += layers[i].gpu_benefit
+                prev_g = True
+                cross = 0
+                for idx in exec_order_idx:
+                    cg = bool((m >> idx) & 1)
+                    if cg != prev_g:
+                        cross += 1
+                    prev_g = cg
+                if not prev_g:
+                    cross += 1
+                used = fixed_vram + exp_b + cross * split_compute_bytes
+                if used < min_cost_val:
+                    min_cost_val = used
+                    min_cost_mask = m
+                if used <= total_budget:
+                    key = (1, round(ben, 12), -cross, -used, -m)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_mask = m
+                        best_fits = True
+            return (best_mask if best_fits else min_cost_mask, best_fits, True)
+        # Larger non-flat loop: treat each layer sequentially with adjacent edge multiplicity 1.
+        runs = [(i, i + 1, 1) for i in range(n)]
+        exact_flag = False
+    else:
+        exact_flag = True
+
+    # State dict keyed by prev_gpu in {0, 1}: list of (cost, benefit, crossings, mask).
+    cur: Dict[int, List[Tuple[int, float, int, int]]] = {
+        1: [(fixed_vram, 0.0, 0, 0)],
+        0: [],
+    }
+    min_used_cur: Dict[int, Tuple[int, int]] = {1: (fixed_vram, 0)}
+
+    for lo, hi, cnt in runs:
+        if cnt == 1 or (hi - lo) == 1:
+            # Single-pass run or 1-layer loop (self-loop adds 0 cross-device edges).
+            for idx in range(lo, hi):
+                lyr = layers[idx]
+                choices = (1,) if (lyr.expert_bytes == 0 or pinned_gpu[idx]) else (0, 1)
+                nxt: Dict[int, List[Tuple[int, float, int, int]]] = {0: [], 1: []}
+                nxt_min: Dict[int, Tuple[int, int]] = {}
+                for pg in (0, 1):
+                    st_list = cur[pg]
+                    for cg in choices:
+                        add_cr = 1 if pg != cg else 0
+                        add_cost = (lyr.expert_bytes if cg else 0) + add_cr * split_compute_bytes
+                        add_ben = lyr.gpu_benefit if cg else 0.0
+                        bit = (1 << idx) if cg else 0
+                        for c, b, cr, m in st_list:
+                            nc = c + add_cost
+                            if nc <= total_budget:
+                                nxt[cg].append((nc, b + add_ben, cr + add_cr, m | bit))
+                        if pg in min_used_cur:
+                            mc, mm = min_used_cur[pg]
+                            cand_m = (mc + add_cost, mm | bit)
+                            if cg not in nxt_min or cand_m < nxt_min[cg]:
+                                nxt_min[cg] = cand_m
+                for cg in (0, 1):
+                    nxt[cg] = _prune_pareto_states(nxt[cg])
+                    if len(nxt[cg]) > max_states:
+                        exact_flag = False
+                        nxt[cg] = nxt[cg][:: max(1, len(nxt[cg]) // max_states)]
+                cur = nxt
+                min_used_cur = nxt_min
+        else:
+            # Multi-layer flat loop [lo, hi) executed cnt times.
+            # Track (start_gpu, prev_gpu) inside the loop; close loopback (cnt - 1) at hi - 1.
+            l_cur: Dict[Tuple[int, int], List[Tuple[int, float, int, int]]] = {}
+            l_min: Dict[Tuple[int, int], Tuple[int, int]] = {}
+            first = layers[lo]
+            f_choices = (1,) if (first.expert_bytes == 0 or pinned_gpu[lo]) else (0, 1)
+            for pg in (0, 1):
+                for sg in f_choices:
+                    add_cr = 1 if pg != sg else 0
+                    add_cost = (first.expert_bytes if sg else 0) + add_cr * split_compute_bytes
+                    add_ben = first.gpu_benefit if sg else 0.0
+                    bit = (1 << lo) if sg else 0
+                    dst = l_cur.setdefault((sg, sg), [])
+                    for c, b, cr, m in cur[pg]:
+                        nc = c + add_cost
+                        if nc <= total_budget:
+                            dst.append((nc, b + add_ben, cr + add_cr, m | bit))
+                    if pg in min_used_cur:
+                        mc, mm = min_used_cur[pg]
+                        cand_m = (mc + add_cost, mm | bit)
+                        if (sg, sg) not in l_min or cand_m < l_min[(sg, sg)]:
+                            l_min[(sg, sg)] = cand_m
+            for k in list(l_cur):
+                l_cur[k] = _prune_pareto_states(l_cur[k])
+
+            for idx in range(lo + 1, hi):
+                lyr = layers[idx]
+                choices = (1,) if (lyr.expert_bytes == 0 or pinned_gpu[idx]) else (0, 1)
+                is_last = idx == (hi - 1)
+                l_nxt: Dict[Tuple[int, int], List[Tuple[int, float, int, int]]] = {}
+                l_nxt_min: Dict[Tuple[int, int], Tuple[int, int]] = {}
+                for (sg, pg), st_list in l_cur.items():
+                    for cg in choices:
+                        add_cr = cnt if pg != cg else 0
+                        if is_last and cg != sg:
+                            add_cr += cnt - 1
+                        add_cost = (lyr.expert_bytes if cg else 0) + add_cr * split_compute_bytes
+                        add_ben = lyr.gpu_benefit if cg else 0.0
+                        bit = (1 << idx) if cg else 0
+                        dst = l_nxt.setdefault((sg, cg), [])
+                        for c, b, cr, m in st_list:
+                            nc = c + add_cost
+                            if nc <= total_budget:
+                                dst.append((nc, b + add_ben, cr + add_cr, m | bit))
+                for (sg, pg), (mc, mm) in l_min.items():
+                    for cg in choices:
+                        add_cr = cnt if pg != cg else 0
+                        if is_last and cg != sg:
+                            add_cr += cnt - 1
+                        add_cost = (lyr.expert_bytes if cg else 0) + add_cr * split_compute_bytes
+                        bit = (1 << idx) if cg else 0
+                        cand_m = (mc + add_cost, mm | bit)
+                        if (sg, cg) not in l_nxt_min or cand_m < l_nxt_min[(sg, cg)]:
+                            l_nxt_min[(sg, cg)] = cand_m
+                for k in list(l_nxt):
+                    l_nxt[k] = _prune_pareto_states(l_nxt[k])
+                    if len(l_nxt[k]) > max_states:
+                        exact_flag = False
+                        l_nxt[k] = l_nxt[k][:: max(1, len(l_nxt[k]) // max_states)]
+                l_cur = l_nxt
+                l_min = l_nxt_min
+
+            cur = {0: [], 1: []}
+            min_used_cur = {}
+            for (_sg, pg), st_list in l_cur.items():
+                cur[pg].extend(st_list)
+            for pg in (0, 1):
+                cur[pg] = _prune_pareto_states(cur[pg])
+            for (_sg, pg), cm in l_min.items():
+                if pg not in min_used_cur or cm < min_used_cur[pg]:
+                    min_used_cur[pg] = cm
+
+    # Close graph back to GPU lm_head.
+    final_states: List[Tuple[int, float, int, int]] = []
+    for pg in (0, 1):
+        add_cr = 1 if pg == 0 else 0
+        add_cost = add_cr * split_compute_bytes
+        for c, b, cr, m in cur[pg]:
+            nc = c + add_cost
+            if nc <= total_budget:
+                final_states.append((nc, b, cr + add_cr, m))
+
+    if final_states:
+        best = max(final_states, key=lambda s: (round(s[1], 12), -s[2], -s[0], -s[3]))
+        return (best[3], True, exact_flag)
+
+    best_infeas = min(
+        ((mc + (split_compute_bytes if pg == 0 else 0), mm) for pg, (mc, mm) in min_used_cur.items()),
+        key=lambda x: x,
+    )
+    return (best_infeas[1], False, exact_flag)
+
+
+def plan_hybrid_expert_offload(
+    layers: Sequence[HybridLayerSpec],
+    gpu_vram_budgets_bytes: Union[int, Sequence[int]],
+    *,
+    reserved_bytes_per_gpu: Optional[Union[int, Sequence[int]]] = None,
+    base_compute_bytes: Union[int, Sequence[int]] = 0,
+    split_compute_bytes: Optional[int] = None,
+    loop_compute_factor: float = 1.0,
+    inter_gpu_split_compute_bytes: int = 0,
+    latency_profile: OffloadLatencyProfile = DEFAULT_OFFLOAD_PROFILE_X8,
+    boundary_model: str = "per_layer_expert",
+    contiguous_gpu: bool = False,
+    pin_loop_core: bool = False,
+    strict: bool = False,
+) -> HybridOffloadPlan:
+    """Select which physical MoE layers keep routed experts on GPU vs CPU host RAM.
+
+    Maximizes GPU-resident ``sum(exec_count * hit_mass)`` subject to dynamic
+    VRAM constraints ``weight_bytes + kv_bytes + compute_bytes(splits) <= budget``,
+    explicitly accounting for the GPU<->CPU graph-split compute buffers created
+    by offloading layers (especially inside multi-pass looped cores).
+
+    Compares the optimal DP plan against three apples-to-apples baselines:
+      - ``greedy_baseline``: density ranking ``(exec_count * hit_mass) / expert_bytes``
+      - ``all_cpu_baseline``: naive ``all_exps=CPU`` (maximum loop-core splits & compute bloat)
+      - ``all_gpu_baseline``: zero offload (shows exact OOM delta when weights exceed VRAM)
+
+    When multiple GPU budgets are provided (``len(gpu_vram_budgets_bytes) >= 2``),
+    also produces and verifies a concrete per-GPU assignment via
+    :func:`plan_physical_block_split`, tightening CPU offload if discrete
+    inter-GPU partitioning introduces fragmentation or inter-GPU split overhead.
+    """
+    if not layers:
+        raise ValueError("layers must be non-empty")
+    seen_ids: Set[str] = set()
+    for lyr in layers:
+        if lyr.layer_id in seen_ids:
+            raise ValueError(f"Duplicate HybridLayerSpec layer_id={lyr.layer_id!r}")
+        seen_ids.add(lyr.layer_id)
+
+    if boundary_model not in VALID_BOUNDARY_MODELS:
+        raise ValueError(
+            f"Unsupported boundary_model={boundary_model!r}; "
+            f"expected one of {VALID_BOUNDARY_MODELS}"
+        )
+
+    if isinstance(gpu_vram_budgets_bytes, (int, bool)):
+        budgets = (_check_strict_int("gpu_vram_budgets_bytes", gpu_vram_budgets_bytes, min_value=1),)
+    else:
+        budgets = tuple(
+            _check_strict_int("gpu_vram_budgets_bytes element", b, min_value=1)
+            for b in gpu_vram_budgets_bytes
+        )
+        if not budgets:
+            raise ValueError("gpu_vram_budgets_bytes must be non-empty")
+    num_gpus = len(budgets)
+    total_budget = sum(budgets)
+
+    if reserved_bytes_per_gpu is None:
+        reserved = tuple(0 for _ in range(num_gpus))
+    elif isinstance(reserved_bytes_per_gpu, (int, bool)):
+        rv = _check_strict_int("reserved_bytes_per_gpu", reserved_bytes_per_gpu, min_value=0)
+        reserved = tuple(rv for _ in range(num_gpus))
+    else:
+        reserved = tuple(
+            _check_strict_int("reserved_bytes_per_gpu element", r, min_value=0)
+            for r in reserved_bytes_per_gpu
+        )
+        if len(reserved) != num_gpus:
+            raise ValueError(
+                f"reserved_bytes_per_gpu length ({len(reserved)}) != num_gpus ({num_gpus})"
+            )
+    total_reserved = sum(reserved)
+
+    base_comp = _resolve_base_compute(base_compute_bytes, num_gpus)
+    total_base_comp = sum(base_comp)
+    split_comp = (
+        latency_profile.split_compute_bytes
+        if split_compute_bytes is None
+        else _check_strict_int("split_compute_bytes", split_compute_bytes, min_value=0)
+    )
+    igpu_split_comp = _check_strict_int(
+        "inter_gpu_split_compute_bytes", inter_gpu_split_compute_bytes, min_value=0
+    )
+    loop_fac = _check_positive_finite("loop_compute_factor", loop_compute_factor)
+
+    n = len(layers)
+    ids = [lyr.layer_id for lyr in layers]
+    counts = [lyr.exec_count for lyr in layers]
+    id_to_idx = {lid: i for i, lid in enumerate(ids)}
+    exec_order_str = _synthesize_loop_execution_order(ids, counts)
+    exec_order_idx = tuple(id_to_idx[lid] for lid in exec_order_str)
+    is_loop_arr = [(lyr.is_loop_core or lyr.exec_count > 1) for lyr in layers]
+    pinned_gpu = [
+        (lyr.expert_bytes == 0) or (pin_loop_core and is_loop_arr[i])
+        for i, lyr in enumerate(layers)
+    ]
+
+    dense_mask = sum((1 << i) for i in range(n) if layers[i].expert_bytes == 0)
+    all_gpu_mask = (1 << n) - 1
+
+    def _eval(name: str, mask: int) -> Tuple[HybridOffloadBaseline, Tuple[HybridLayerDecision, ...]]:
+        return _score_hybrid_mask(
+            name=name,
+            on_gpu_mask=mask,
+            layers=layers,
+            exec_order_idx=exec_order_idx,
+            is_loop_arr=is_loop_arr,
+            total_budget=total_budget,
+            total_reserved=total_reserved,
+            total_base_compute=total_base_comp,
+            split_compute_bytes=split_comp,
+            loop_compute_factor=loop_fac,
+            profile=latency_profile,
+            boundary_model=boundary_model,
+        )
+
+    all_cpu_base, _ = _eval("all_exps_cpu", dense_mask)
+    all_gpu_base, _ = _eval("all_gpu", all_gpu_mask)
+
+    # Greedy density baseline: rank by benefit_per_byte = (exec_count * hit_mass) / expert_bytes.
+    greedy_mask = sum((1 << i) for i in range(n) if pinned_gpu[i])
+    greedy_candidates = sorted(
+        (i for i in range(n) if not pinned_gpu[i]),
+        key=lambda i: (-layers[i].benefit_per_byte, -layers[i].exec_count, -layers[i].gpu_benefit, i),
+    )
+    for idx in greedy_candidates:
+        cand_mask = greedy_mask | (1 << idx)
+        cand_b, _ = _eval("greedy_cand", cand_mask)
+        cur_b, _ = _eval("greedy_cur", greedy_mask)
+        if cand_b.fits or cand_b.total_gpu_bytes < cur_b.total_gpu_bytes:
+            greedy_mask = cand_mask
+    greedy_base, _ = _eval("greedy_density", greedy_mask)
+
+    raw_nl_c = sum(lyr.compute_bytes for i, lyr in enumerate(layers) if not is_loop_arr[i])
+    raw_lp_c = sum(lyr.compute_bytes for i, lyr in enumerate(layers) if is_loop_arr[i])
+    fixed_comp_no_split = _gpu_compute_bytes(
+        active=True,
+        base_comp=total_base_comp,
+        split_comp=0,
+        n_boundaries=0,
+        raw_nonloop_comp=raw_nl_c,
+        raw_loop_comp=raw_lp_c,
+        loop_compute_factor=loop_fac,
+        has_loop_block=any(is_loop_arr),
+        loop_core_compute_bytes=0,
+    )
+    fixed_vram_no_split = (
+        total_reserved
+        + sum(lyr.weight_bytes + lyr.exec_count * lyr.kv_bytes_per_exec for lyr in layers)
+        + fixed_comp_no_split
+    )
+
+    is_exact = True
+    strategy: str
+
+    if contiguous_gpu:
+        strategy = "exact_contiguous_window"
+        req_mask = sum((1 << i) for i in range(n) if pinned_gpu[i])
+        best_c_key: Optional[Tuple[int, float, int, int, int]] = None
+        opt_mask = req_mask
+        min_vram = 1 << 62
+        min_mask = req_mask
+        candidates_masks: Set[int] = {req_mask}
+        for lo in range(n):
+            win = req_mask
+            for hi in range(lo, n):
+                win |= 1 << hi
+                candidates_masks.add(win)
+        for cm in sorted(candidates_masks):
+            cb, _ = _eval("win", cm)
+            if cb.total_gpu_bytes < min_vram:
+                min_vram = cb.total_gpu_bytes
+                min_mask = cm
+            if cb.fits:
+                key = (1, round(cb.gpu_benefit, 12), -cb.boundary_crossings, -cb.total_gpu_bytes, -cm)
+                if best_c_key is None or key > best_c_key:
+                    best_c_key = key
+                    opt_mask = cm
+        if best_c_key is None:
+            opt_mask = min_mask
+    elif boundary_model == "per_layer_expert":
+        strategy = "exact_knapsack_dp"
+        # Start from pinned layers on GPU and remaining offloadable layers on CPU.
+        # Moving layer i from CPU -> GPU changes VRAM by:
+        #   delta_i = expert_bytes_i - 2 * exec_count_i * split_compute_bytes.
+        # Any item with delta_i <= 0 is strictly VRAM-free (or VRAM-saving!) and
+        # reduces boundary crossings while adding >= 0 benefit -> always keep on GPU.
+        base_mask = sum((1 << i) for i in range(n) if pinned_gpu[i])
+        pos_items: List[Tuple[int, int, float, int]] = []
+        for i, lyr in enumerate(layers):
+            if pinned_gpu[i]:
+                continue
+            cross_save = 2 * lyr.exec_count
+            delta_b = lyr.expert_bytes - cross_save * split_comp
+            if delta_b <= 0:
+                base_mask |= 1 << i
+            else:
+                pos_items.append((i, delta_b, lyr.gpu_benefit, -cross_save))
+
+        base_eval, _ = _eval("base", base_mask)
+        if base_eval.fits:
+            add_mask, is_exact = _solve_exact_knapsack_per_layer(
+                pos_items,
+                base_eval.headroom_bytes,
+                base_eval.boundary_crossings,
+            )
+            opt_mask = base_mask | add_mask
+            if not is_exact:
+                strategy = "bucketed_knapsack_dp"
+        else:
+            opt_mask = base_mask
+    else:
+        strategy = "exact_fused_boundary_dp"
+        opt_mask, _fits_cf, is_exact = _solve_contiguous_fused_dp(
+            layers,
+            exec_order_idx,
+            is_loop_arr,
+            pinned_gpu,
+            total_budget,
+            fixed_vram_no_split,
+            split_comp,
+        )
+        if not is_exact:
+            strategy = "pruned_fused_boundary_dp"
+
+    # For multi-GPU budgets, verify an actual discrete per-GPU placement via
+    # plan_physical_block_split(). If fragmentation or inter-GPU split overhead
+    # causes a GPU to overflow, conservatively offload the lowest benefit-per-byte
+    # unpinned GPU layer until every GPU fits (or no more unpinned layers remain).
+    gpu_split_plan: Optional[PhysicalBlockSplitPlan] = None
+    if num_gpus >= 2:
+        def _build_mgpu_plan(mask: int) -> PhysicalBlockSplitPlan:
+            _b_tmp, decs_tmp = _eval("mgpu_tmp", mask)
+            # Offload boundary split compute is already unrolled across loop passes;
+            # apply loop_compute_factor only to intrinsic lyr.compute_bytes.
+            pre_scale_loop = loop_fac != 1.0 and split_comp > 0
+            pblocks = [
+                PhysicalBlockSpec(
+                    block_id=lyr.layer_id,
+                    weight_bytes=lyr.weight_bytes + (lyr.expert_bytes if decs_tmp[i].experts_on_gpu else 0),
+                    kv_bytes_per_exec=lyr.kv_bytes_per_exec,
+                    compute_bytes=(
+                        (
+                            int(math.ceil(lyr.compute_bytes * loop_fac))
+                            if (pre_scale_loop and is_loop_arr[i])
+                            else lyr.compute_bytes
+                        )
+                        + decs_tmp[i].boundary_crossings * split_comp
+                    ),
+                    exec_count=lyr.exec_count,
+                    is_loop_core=is_loop_arr[i],
+                )
+                for i, lyr in enumerate(layers)
+            ]
+            return plan_physical_block_split(
+                pblocks,
+                budgets,
+                execution_order=exec_order_str,
+                reserved_bytes_per_gpu=reserved,
+                kv_follows_owner=True,
+                contiguous=True,
+                strict=False,
+                base_compute_bytes=base_comp,
+                split_compute_bytes=igpu_split_comp,
+                loop_compute_factor=1.0 if pre_scale_loop else loop_fac,
+            )
+
+        gpu_split_plan = _build_mgpu_plan(opt_mask)
+        adjusted = False
+        while not gpu_split_plan.fits:
+            # Pick lowest density unpinned GPU-resident layer whose removal shrinks GPU VRAM.
+            removable = [
+                i
+                for i in range(n)
+                if not pinned_gpu[i] and bool((opt_mask >> i) & 1)
+            ]
+            if not removable:
+                break
+            if boundary_model == "per_layer_expert":
+                removable = [
+                    i for i in removable if layers[i].expert_bytes > 2 * layers[i].exec_count * split_comp
+                ]
+                if not removable:
+                    break
+            drop_i = min(
+                removable,
+                key=lambda i: (layers[i].benefit_per_byte, layers[i].exec_count, -layers[i].expert_bytes, -i),
+            )
+            opt_mask &= ~(1 << drop_i)
+            adjusted = True
+            gpu_split_plan = _build_mgpu_plan(opt_mask)
+        if adjusted:
+            is_exact = False
+            strategy = f"{strategy}_mgpu_adjusted"
+
+    opt_eval, opt_decisions = _eval("optimal", opt_mask)
+    if gpu_split_plan is not None:
+        # Match per-GPU split accounting exactly (including inter-GPU split buffers
+        # and idle GPUs carrying zero active base_compute_bytes).
+        final_comp = gpu_split_plan.total_compute_bytes
+        final_total_gpu = sum(a.total_used_bytes for a in gpu_split_plan.assignments)
+        final_headroom = min(a.headroom_bytes for a in gpu_split_plan.assignments)
+        final_fits = gpu_split_plan.fits
+    else:
+        final_comp = opt_eval.compute_bytes
+        final_total_gpu = opt_eval.total_gpu_bytes
+        final_headroom = opt_eval.headroom_bytes
+        final_fits = opt_eval.fits
+
+    plan = HybridOffloadPlan(
+        strategy=strategy,
+        boundary_model=boundary_model,
+        is_exact=is_exact,
+        gpu_vram_budgets_bytes=budgets,
+        total_budget_bytes=total_budget,
+        decisions=opt_decisions,
+        gpu_expert_layer_ids=opt_eval.gpu_expert_layer_ids,
+        cpu_expert_layer_ids=opt_eval.cpu_expert_layer_ids,
+        gpu_weight_bytes=opt_eval.gpu_weight_bytes,
+        gpu_expert_bytes=opt_eval.gpu_expert_bytes,
+        cpu_expert_bytes=opt_eval.cpu_expert_bytes,
+        kv_bytes=opt_eval.kv_bytes,
+        compute_bytes=final_comp,
+        reserved_bytes=opt_eval.reserved_bytes,
+        total_gpu_bytes=final_total_gpu,
+        headroom_bytes=final_headroom,
+        fits=final_fits,
+        boundary_crossings=opt_eval.boundary_crossings,
+        loop_core_crossings=opt_eval.loop_core_crossings,
+        loop_core_layers_on_gpu=opt_eval.loop_core_layers_on_gpu,
+        loop_core_layers_total=opt_eval.loop_core_layers_total,
+        gpu_benefit=opt_eval.gpu_benefit,
+        cpu_benefit=opt_eval.cpu_benefit,
+        total_benefit=opt_eval.total_benefit,
+        gpu_benefit_fraction=opt_eval.gpu_benefit_fraction,
+        estimated_offload_latency_us=opt_eval.estimated_offload_latency_us,
+        greedy_baseline=greedy_base,
+        all_cpu_baseline=all_cpu_base,
+        all_gpu_baseline=all_gpu_base,
+        gpu_split_plan=gpu_split_plan,
+    )
+    if strict and not plan.fits:
+        raise ValueError(
+            f"Hybrid expert offload infeasible for budget(s) {list(budgets)}: "
+            f"min_total_gpu_bytes={plan.total_gpu_bytes}, headroom_bytes={plan.headroom_bytes}"
         )
     return plan
